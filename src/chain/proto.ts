@@ -1,4 +1,4 @@
-// Canonical Protobuf wire encoder for Earth Network (earth-2) transparent and private transactions.
+// Canonical Protobuf wire encoder for Earth Network (earth-3) transparent and private transactions.
 // Guarantees canonical encoding per PRIVACY_FORMATS.md §11: ascending field order,
 // minimal varints, omitted zero/empty defaults.
 
@@ -225,7 +225,7 @@ export function encodeWasmExecuteContract(params: {
   return concatBytes(...parts);
 }
 
-// MARK: - Shielded Bundle & Private Messages (PRIVACY_FORMATS.md §12 + v1.8.0)
+// MARK: - Shielded Bundle & Private Messages (earth-3, PRIVACY_FORMATS.md §12)
 
 export interface ProtoAction {
   anchor: Uint8Array;
@@ -234,6 +234,9 @@ export interface ProtoAction {
   cv: Uint8Array;
   ciphertext: Uint8Array;
   proof: Uint8Array;
+  rk: Uint8Array;
+  spendAuthSig: Uint8Array;
+  outCiphertext: Uint8Array;
 }
 
 export interface ProtoBundle {
@@ -250,7 +253,103 @@ export function encodeAction(a: ProtoAction): Uint8Array {
     pbBytes(4, a.cv),
     pbBytes(5, a.ciphertext),
     pbBytes(6, a.proof),
+    pbBytes(7, a.rk),
+    pbBytes(8, a.spendAuthSig),
+    pbBytes(9, a.outCiphertext),
   );
+}
+
+export interface ProtoStakeProof {
+  proof: Uint8Array;
+  anchor: Uint8Array;
+  nullifiers: Uint8Array[];
+  commitment: Uint8Array;
+  ciphertext: Uint8Array;
+  creditNullifier: Uint8Array;
+  creditCommitment: Uint8Array;
+  creditCiphertext: Uint8Array;
+  clearBefore: bigint;
+  debtRoot: Uint8Array;
+  groundworksTags: Uint8Array[];
+  creditGroundworksTag: Uint8Array;
+  voteTag: Uint8Array;
+  voteWeight: bigint;
+  creditVoteTag: Uint8Array;
+  creditVoteWeight: bigint;
+  pendingKey: Uint8Array;
+  pendingTime: bigint;
+  pendingExposed: bigint;
+  rk: Uint8Array;
+  spendAuthSig: Uint8Array;
+}
+
+export function encodeStakeProof(p: ProtoStakeProof): Uint8Array {
+  const parts: Uint8Array[] = [pbBytes(1, p.proof), pbBytes(2, p.anchor)];
+  for (const nf of p.nullifiers) parts.push(pbBytes(3, nf));
+  parts.push(
+    pbBytes(9, p.commitment),
+    pbBytes(10, p.ciphertext),
+    pbBytes(11, p.creditNullifier),
+    pbBytes(12, p.creditCommitment),
+    pbBytes(13, p.creditCiphertext),
+    pbVarint(14, p.clearBefore),
+    pbBytes(15, p.debtRoot),
+  );
+  for (const tag of p.groundworksTags) parts.push(pbBytes(16, tag));
+  parts.push(
+    pbBytes(17, p.creditGroundworksTag),
+    pbBytes(18, p.voteTag),
+    pbVarint(19, p.voteWeight),
+    pbBytes(20, p.creditVoteTag),
+    pbVarint(21, p.creditVoteWeight),
+    pbBytes(22, p.pendingKey),
+    pbVarint(23, p.pendingTime),
+    pbVarint(24, p.pendingExposed),
+    pbBytes(25, p.rk),
+    pbBytes(26, p.spendAuthSig),
+  );
+  return concatBytes(...parts);
+}
+
+export interface ProtoWeightedVoteOption {
+  option: number;
+  weight: string;
+}
+
+export function encodeWeightedVoteOption(o: ProtoWeightedVoteOption): Uint8Array {
+  return concatBytes(pbVarint(1, o.option), pbString(2, o.weight));
+}
+
+export interface ProtoMsgStakeVote {
+  bundle: ProtoBundle;
+  proposalId: bigint;
+  validator: string;
+  options: ProtoWeightedVoteOption[];
+  weight: bigint;
+  proof: Uint8Array;
+  voteNullifiers: Uint8Array[];
+  debtRoot: Uint8Array;
+  vintage?: number;
+  rk: Uint8Array;
+  spendAuthSig: Uint8Array;
+}
+
+export function encodeMsgStakeVote(v: ProtoMsgStakeVote): Uint8Array {
+  const parts: Uint8Array[] = [
+    pbMsg(1, encodeBundle(v.bundle)),
+    pbVarint(2, v.proposalId),
+    pbString(3, v.validator),
+  ];
+  for (const opt of v.options) parts.push(pbMsg(4, encodeWeightedVoteOption(opt)));
+  parts.push(pbVarint(5, v.weight), pbBytes(8, v.proof));
+  for (const vnf of v.voteNullifiers) parts.push(pbBytes(10, vnf));
+  parts.push(
+    pbBytes(11, v.debtRoot),
+    pbVarint(12, v.vintage ?? 0),
+    pbBytes(13, v.rk),
+    pbBytes(14, v.spendAuthSig),
+  );
+  return concatBytes(...parts);
 }
 
 export function encodeBundle(b: ProtoBundle): Uint8Array {
@@ -419,7 +518,7 @@ export function encodeMsgVoteProposal(params: {
   );
 }
 
-/** v1.8.0 MsgExecuteContractPrivate */
+/** MsgExecuteContractPrivate */
 export function encodeMsgExecuteContractPrivate(params: {
   bundle: ProtoBundle;
   contract: string;

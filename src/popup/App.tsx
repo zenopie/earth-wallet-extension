@@ -8,7 +8,8 @@ import {
   parseToMicro,
 } from "../chain/config";
 import type { ActivityItem } from "../chain/sync";
-import type { PendingApproval } from "../background/index";
+import type { VerifiedPaymentDisclosure } from "../chain/tx";
+import type { ConnectScope, PendingApproval } from "../background/index";
 import type { WalletMeta } from "../wallet/vault";
 
 interface AccountSnapshot {
@@ -36,6 +37,7 @@ interface StatusResponse {
   account: AccountSnapshot | null;
   network: NetworkSettings;
   approvedOrigins: string[];
+  originScopes?: Record<string, ConnectScope>;
   syncing: boolean;
   syncMessage: string;
   pendingApproval: PendingApproval | null;
@@ -88,6 +90,15 @@ export default function App() {
   const [apiInput, setApiInput] = useState("");
   const [exportPass, setExportPass] = useState("");
   const [revealedMnemonic, setRevealedMnemonic] = useState("");
+  const [viewingKeys, setViewingKeys] = useState<{
+    fullViewingKey: string;
+    incomingViewingKey: string;
+    outgoingViewingKey: string;
+  } | null>(null);
+  const [disclosureInput, setDisclosureInput] = useState("");
+  const [verifiedDisclosure, setVerifiedDisclosure] = useState<VerifiedPaymentDisclosure | null>(
+    null,
+  );
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -201,7 +212,7 @@ export default function App() {
             />
             <h1 style={{ margin: "0 0 6px", fontSize: 22 }}>Earth Wallet</h1>
             <p className="muted" style={{ margin: 0 }}>
-              Private-by-default wallet for Earth Network (<span className="mono">earth-2</span>)
+              Private-by-default wallet for Earth Network (<span className="mono">earth-3</span>)
             </p>
           </div>
 
@@ -628,7 +639,7 @@ export default function App() {
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span className="eyebrow">Total ERTH Balance</span>
                 <span className="badge">
-                  {acc.isRegistered ? "Verified Human" : "earth-2"}
+                  {acc.isRegistered ? "Verified Human" : "earth-3"}
                 </span>
               </div>
               <div className="hero-amount">{formatMicro(totalErth)} ERTH</div>
@@ -720,19 +731,31 @@ export default function App() {
                       </div>
                       <div style={{ textAlign: "right" }}>
                         <div style={{ fontWeight: 600, fontSize: 12.5 }}>{item.amountText}</div>
-                        {item.txHash && (
-                          <button
-                            className="icon-btn"
-                            style={{ padding: "2px 6px", fontSize: 10, marginTop: 2 }}
-                            onClick={() =>
-                              chrome.tabs.create({
-                                url: `https://erth.network/explorer/tx/${item.txHash}`,
-                              })
-                            }
-                          >
-                            Explorer ↗
-                          </button>
-                        )}
+                        <div style={{ display: "inline-flex", gap: 4, marginTop: 2 }}>
+                          {item.paymentDisclosure && (
+                            <button
+                              className="icon-btn"
+                              style={{ padding: "2px 6px", fontSize: 10 }}
+                              onClick={() => copyText(`pay-${item.id}`, item.paymentDisclosure!)}
+                              title="Copy per-tx erthpay1… payment disclosure"
+                            >
+                              {copiedKey === `pay-${item.id}` ? "Copied" : "Receipt"}
+                            </button>
+                          )}
+                          {item.txHash && (
+                            <button
+                              className="icon-btn"
+                              style={{ padding: "2px 6px", fontSize: 10 }}
+                              onClick={() =>
+                                chrome.tabs.create({
+                                  url: `https://erth.network/explorer/tx/${item.txHash}`,
+                                })
+                              }
+                            >
+                              Explorer ↗
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   ))
@@ -749,22 +772,144 @@ export default function App() {
                   {status.approvedOrigins.length === 0 ? (
                     <div className="muted">No connected sites yet.</div>
                   ) : (
-                    status.approvedOrigins.map((o) => (
-                      <div key={o} className="row">
-                        <span className="mono" style={{ fontSize: 11.5 }}>
-                          {o}
-                        </span>
+                    status.approvedOrigins.map((o) => {
+                      const sc = status.originScopes?.[o] ?? "identity";
+                      return (
+                        <div key={o} className="row">
+                          <div>
+                            <div className="mono" style={{ fontSize: 11.5 }}>
+                              {o}
+                            </div>
+                            <div className="muted" style={{ fontSize: 10.5 }}>
+                              Scope: {sc.toUpperCase()}
+                            </div>
+                          </div>
+                          <button
+                            className="icon-btn"
+                            onClick={async () => {
+                              await popupCall("REVOKE_ORIGIN", { origin: o });
+                              await refreshStatus();
+                            }}
+                          >
+                            Revoke
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div className="eyebrow">Viewing Keys (Read-Only · Cannot Spend)</div>
+                  {viewingKeys ? (
+                    <>
+                      <div>
+                        <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
+                          Full Viewing Key (<span className="mono">erthfvk1…</span> — incoming,
+                          outgoing &amp; spends)
+                        </div>
+                        <div className="copy-box">{viewingKeys.fullViewingKey}</div>
                         <button
-                          className="icon-btn"
-                          onClick={async () => {
-                            await popupCall("REVOKE_ORIGIN", { origin: o });
-                            await refreshStatus();
-                          }}
+                          className="btn btn-secondary"
+                          style={{ marginTop: 6 }}
+                          onClick={() => copyText("fvk", viewingKeys.fullViewingKey)}
                         >
-                          Revoke
+                          {copiedKey === "fvk" ? "Copied FVK" : "Copy Full Viewing Key"}
                         </button>
                       </div>
-                    ))
+                      <div>
+                        <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
+                          Incoming Viewing Key (<span className="mono">erthivk1…</span> — incoming
+                          notes only)
+                        </div>
+                        <div className="copy-box">{viewingKeys.incomingViewingKey}</div>
+                        <button
+                          className="btn btn-secondary"
+                          style={{ marginTop: 6 }}
+                          onClick={() => copyText("ivk", viewingKeys.incomingViewingKey)}
+                        >
+                          {copiedKey === "ivk" ? "Copied IVK" : "Copy Incoming Viewing Key"}
+                        </button>
+                      </div>
+                      <div>
+                        <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
+                          Outgoing Viewing Key (<span className="mono">erthovk1…</span> — audit
+                          sent notes)
+                        </div>
+                        <div className="copy-box">{viewingKeys.outgoingViewingKey}</div>
+                        <button
+                          className="btn btn-secondary"
+                          style={{ marginTop: 6 }}
+                          onClick={() => copyText("ovk", viewingKeys.outgoingViewingKey)}
+                        >
+                          {copiedKey === "ovk" ? "Copied OVK" : "Copy Outgoing Viewing Key"}
+                        </button>
+                      </div>
+                      <button
+                        className="icon-btn"
+                        onClick={() => setViewingKeys(null)}
+                      >
+                        Hide Viewing Keys
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      className="btn btn-secondary"
+                      onClick={async () => {
+                        setError("");
+                        try {
+                          const vk = await popupCall<{
+                            fullViewingKey: string;
+                            incomingViewingKey: string;
+                            outgoingViewingKey: string;
+                          }>("GET_VIEWING_KEYS");
+                          setViewingKeys(vk);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                    >
+                      Export Viewing Keys (FVK / IVK / OVK)
+                    </button>
+                  )}
+                </div>
+
+                <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div className="eyebrow">Verify Payment Disclosure (erthpay1…)</div>
+                  <input
+                    className="input mono"
+                    placeholder="erthpay1…"
+                    value={disclosureInput}
+                    onChange={(e) => setDisclosureInput(e.target.value)}
+                  />
+                  <button
+                    className="btn btn-secondary"
+                    disabled={busy || !disclosureInput.trim()}
+                    onClick={async () => {
+                      setError("");
+                      setVerifiedDisclosure(null);
+                      setBusy(true);
+                      try {
+                        const res = await popupCall<VerifiedPaymentDisclosure>(
+                          "VERIFY_PAYMENT_DISCLOSURE",
+                          { disclosure: disclosureInput.trim() },
+                        );
+                        setVerifiedDisclosure(res);
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    {busy ? "Verifying…" : "Verify Receipt On-Chain"}
+                  </button>
+                  {verifiedDisclosure && (
+                    <div className="ok-box" style={{ fontSize: 11.5 }}>
+                      Verified: <strong>{formatMicro(verifiedDisclosure.value)} {denomSymbol(verifiedDisclosure.denom)}</strong>{" "}
+                      to <span className="mono">{verifiedDisclosure.recipientAddress.slice(0, 14)}…</span>
+                      {verifiedDisclosure.memoText ? ` (${verifiedDisclosure.memoText})` : ""}
+                    </div>
                   )}
                 </div>
 

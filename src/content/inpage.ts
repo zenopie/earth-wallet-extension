@@ -48,6 +48,8 @@ interface PendingCall {
     }
   });
 
+  const targetOrigin = window.location.origin !== "null" ? window.location.origin : "*";
+
   function request<T = unknown>(method: string, params?: unknown): Promise<T> {
     const id = nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -57,7 +59,7 @@ interface PendingCall {
       });
       window.postMessage(
         { source: REQ_SOURCE, type: "REQUEST", id, method, params: params ?? {} },
-        "*",
+        targetOrigin,
       );
     });
   }
@@ -65,12 +67,16 @@ interface PendingCall {
   const provider = {
     isEarthWallet: true,
     version: "1.0.0",
-    chainId: "earth-2",
+    chainId: "earth-3",
 
     request,
-    connect: () => request("connect"),
+    connect: (options?: { scope?: "fvk" | "ivk" | "identity" }) =>
+      request("connect", options ?? {}),
     disconnect: () => request("disconnect"),
     getAccount: () => request("getAccount"),
+    getViewingKeys: () => request("getViewingKeys"),
+    verifyPaymentDisclosure: (disclosure: string) =>
+      request("verifyPaymentDisclosure", { disclosure }),
     getBalances: () => request("getBalances"),
     sync: () => request("sync"),
 

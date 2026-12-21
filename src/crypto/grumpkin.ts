@@ -180,6 +180,11 @@ function canonicalY(x: bigint): bigint | null {
 export const TAG_GEN = frTag("earth.gen");
 export const TAG_CV_R = frTag("earth.cv.r");
 export const TAG_BSIG = frTag("earth.bsig");
+export const TAG_SPEND_G = frTag("earth.spend.g");
+export const TAG_SASIG = frTag("earth.sasig");
+
+const SASIG_NONCE_PREFIX = new TextEncoder().encode("earth.sasig.nonce");
+export const SPEND_AUTH_SIG_BYTES = 96;
 
 export function hashToPoint(tag: bigint, input: bigint): { point: GrumpkinPoint; ctr: number } {
   for (let ctr = 0; ; ctr++) {
@@ -193,6 +198,12 @@ let cachedR: GrumpkinPoint | null = null;
 export function grumpkinR(): GrumpkinPoint {
   if (!cachedR) cachedR = hashToPoint(TAG_CV_R, 0n).point;
   return cachedR;
+}
+
+let cachedGSpend: GrumpkinPoint | null = null;
+export function grumpkinGSpend(): GrumpkinPoint {
+  if (!cachedGSpend) cachedGSpend = hashToPoint(TAG_SPEND_G, 0n).point;
+  return cachedGSpend;
 }
 
 const valueBaseCache = new Map<bigint, GrumpkinPoint>();
@@ -230,14 +241,16 @@ function bindingChallenge(rn: GrumpkinPoint, bvk: GrumpkinPoint, sighash: bigint
 
 export function signBinding(bsk: bigint, sighash: bigint, rnd32: Uint8Array): Uint8Array {
   if (rnd32.length !== 32) throw new Error("rnd32 must be 32 bytes");
-  const digest = sha512(concatBytes(bigIntToBytesBE(bsk, 32), frToBytes(sighash), rnd32));
+  const bskMod = ((bsk % GRUMPKIN_N) + GRUMPKIN_N) % GRUMPKIN_N;
+  if (bskMod === 0n) throw new Error("Degenerate binding key (bsk == 0)");
+  const digest = sha512(concatBytes(bigIntToBytesBE(bskMod, 32), frToBytes(sighash), rnd32));
   const k = bytesToBigIntBE(digest) % GRUMPKIN_N;
   if (k === 0n) throw new Error("Zero binding nonce");
   const R = grumpkinR();
   const rn = pointMul(R, k);
-  const bvk = pointMul(R, bsk);
+  const bvk = pointMul(R, bskMod);
   const e = bindingChallenge(rn, bvk, sighash);
-  const s = (k + e * bsk) % GRUMPKIN_N;
+  const s = (k + e * bskMod) % GRUMPKIN_N;
   return concatBytes(pointToBytes(rn), bigIntToBytesBE(s, 32));
 }
 
@@ -254,5 +267,71 @@ export function verifyBinding(bvk: GrumpkinPoint, sighash: bigint, sig: Uint8Arr
   if (s >= GRUMPKIN_N) return false;
   const lhs = pointMul(grumpkinR(), s);
   const rhs = pointAdd(rn, pointMul(bvk, bindingChallenge(rn, bvk, sighash)));
+  return lhs.x === rhs.x && lhs.y === rhs.y;
+}
+
+// MARK: - Grumpkin Spend-Authorization Signatures (base G_SPEND)
+
+/** ak = ask * G_SPEND. */
+export function spendAuthKey(ask: bigint): GrumpkinPoint {
+  return pointMul(grumpkinGSpend(), ask);
+}
+
+/** rk = ak + alpha * G_SPEND. */
+export function randomizeAK(ak: GrumpkinPoint, alpha: bigint): GrumpkinPoint {
+  return pointAdd(ak, pointMul(grumpkinGSpend(), alpha));
+}
+
+/** rsk = (ask + alpha) mod n. */
+export function randomizeASK(ask: bigint, alpha: bigint): bigint {
+  return (((ask + alpha) % GRUMPKIN_N) + GRUMPKIN_N) % GRUMPKIN_N;
+}
+
+function spendAuthChallenge(rn: GrumpkinPoint, rk: GrumpkinPoint, sighash: bigint): bigint {
+  return poseidon2Hash([TAG_SASIG, rn.x, rn.y, rk.x, rk.y, sighash]);
+}
+
+/**
+ * Grumpkin Schnorr spend-authorization signature under G_SPEND (earth-3):
+ * k = SHA512("earth.sasig.nonce" || be32(rsk) || be32(sighash) || rnd32) mod n,
+ * Rn = k * G_SPEND, rk = rsk * G_SPEND,
+ * e = Poseidon2([TAG_SASIG, Rn.x, Rn.y, rk.x, rk.y, sighash]),
+ * s = (k + e * rsk) mod n, sig = Rn.x(32) || Rn.y(32) || be32(s) (96 bytes).
+ */
+export function signSpendAuth(rsk: bigint, sighash: bigint, rnd32: Uint8Array): Uint8Array {
+  if (rnd32.length !== 32) throw new Error("rnd32 must be 32 bytes");
+  const rskMod = ((rsk % GRUMPKIN_N) + GRUMPKIN_N) % GRUMPKIN_N;
+  if (rskMod === 0n) throw new Error("Degenerate randomized spend key (rsk == 0)");
+  const digest = sha512(
+    concatBytes(SASIG_NONCE_PREFIX, bigIntToBytesBE(rskMod, 32), frToBytes(sighash), rnd32),
+  );
+  const k = bytesToBigIntBE(digest) % GRUMPKIN_N;
+  if (k === 0n) throw new Error("Zero spend-auth nonce");
+  const gSpend = grumpkinGSpend();
+  const rn = pointMul(gSpend, k);
+  const rk = pointMul(gSpend, rskMod);
+  const e = spendAuthChallenge(rn, rk, sighash);
+  const s = (k + e * rskMod) % GRUMPKIN_N;
+  return concatBytes(pointToBytes(rn), bigIntToBytesBE(s, 32));
+}
+
+/**
+ * Verifies a 96-byte Grumpkin spend-authorization signature:
+ * sig.length == 96, rk & Rn on curve and non-infinity, s < n, s * G_SPEND == Rn + e * rk.
+ */
+export function verifySpendAuth(rk: GrumpkinPoint, sighash: bigint, sig: Uint8Array): boolean {
+  if (sig.length !== SPEND_AUTH_SIG_BYTES || !isOnCurve(rk) || isInfinity(rk)) return false;
+  let rn: GrumpkinPoint;
+  try {
+    rn = pointFromBytes(sig.slice(0, 64));
+  } catch {
+    return false;
+  }
+  if (isInfinity(rn)) return false;
+  const s = bytesToBigIntBE(sig.slice(64, 96));
+  if (s >= GRUMPKIN_N) return false;
+  const e = spendAuthChallenge(rn, rk, sighash);
+  const lhs = pointMul(grumpkinGSpend(), s);
+  const rhs = pointAdd(rn, pointMul(rk, e));
   return lhs.x === rhs.x && lhs.y === rhs.y;
 }

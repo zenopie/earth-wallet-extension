@@ -9,6 +9,7 @@ const PBKDF2_ITERATIONS = 210_000;
 export interface WalletMeta {
   id: string;
   name: string;
+  account?: number;
   address: string;
   shieldedAddress: string;
   createdAt: number;
@@ -92,7 +93,6 @@ export const chromeLocalStorage: StorageAdapter = {
 export class VaultManager {
   private storage: StorageAdapter;
   private unlockedPayload: DecryptedVaultPayload | null = null;
-  private cachedPassword: string | null = null;
   private cachedKeys = new Map<string, EarthWalletKeys>();
 
   constructor(storage: StorageAdapter = chromeLocalStorage) {
@@ -118,23 +118,26 @@ export class VaultManager {
     name: string;
     password: string;
     mnemonic?: string;
+    account?: number;
     strength?: 128 | 256;
   }): Promise<{ meta: WalletMeta; mnemonic: string }> {
     const password = params.password;
     if (password.length < 6) {
       throw new Error("Password must be at least 6 characters");
     }
+    const account = params.account ?? 0;
     const mnemonic = params.mnemonic
       ? params.mnemonic.trim().replace(/\s+/g, " ")
       : createMnemonic(params.strength ?? 128);
     if (!isValidMnemonic(mnemonic)) {
       throw new Error("Invalid recovery phrase");
     }
-    const keys = deriveKeysFromMnemonic(mnemonic);
+    const keys = deriveKeysFromMnemonic(mnemonic, account);
     const id = crypto.randomUUID();
     const meta: WalletMeta = {
       id,
       name: params.name.trim() || "Earth Wallet",
+      account,
       address: keys.address,
       shieldedAddress: keys.shieldedAddress,
       createdAt: Date.now(),
@@ -162,7 +165,6 @@ export class VaultManager {
     });
 
     this.unlockedPayload = payload;
-    this.cachedPassword = password;
     this.cachedKeys.set(id, keys);
     return { meta, mnemonic };
   }
@@ -177,16 +179,20 @@ export class VaultManager {
       throw new Error("Incorrect password");
     }
     this.unlockedPayload = payload;
-    this.cachedPassword = password;
     const active = rec.wallets.find((w) => w.id === rec.activeId) ?? rec.wallets[0];
     if (!active) throw new Error("Vault is empty");
-    this.cachedKeys.set(active.id, deriveKeysFromMnemonic(payload.mnemonics[active.id]));
+    const keys = deriveKeysFromMnemonic(payload.mnemonics[active.id], active.account ?? 0);
+    this.cachedKeys.set(active.id, keys);
+    if (active.shieldedAddress !== keys.shieldedAddress || active.address !== keys.address) {
+      active.address = keys.address;
+      active.shieldedAddress = keys.shieldedAddress;
+      await this.storage.set<EncryptedVaultRecord>(STORAGE_VAULT_KEY, rec);
+    }
     return active;
   }
 
   lock(): void {
     this.unlockedPayload = null;
-    this.cachedPassword = null;
     this.cachedKeys.clear();
   }
 
@@ -200,7 +206,10 @@ export class VaultManager {
       activeId: id,
     });
     if (this.unlockedPayload && !this.cachedKeys.has(id)) {
-      this.cachedKeys.set(id, deriveKeysFromMnemonic(this.unlockedPayload.mnemonics[id]));
+      this.cachedKeys.set(
+        id,
+        deriveKeysFromMnemonic(this.unlockedPayload.mnemonics[id], target.account ?? 0),
+      );
     }
     return target;
   }
@@ -215,7 +224,7 @@ export class VaultManager {
     if (!keys) {
       const m = this.unlockedPayload.mnemonics[active.id];
       if (!m) throw new Error("Missing recovery phrase");
-      keys = deriveKeysFromMnemonic(m);
+      keys = deriveKeysFromMnemonic(m, active.account ?? 0);
       this.cachedKeys.set(active.id, keys);
     }
     return { meta: active, keys };

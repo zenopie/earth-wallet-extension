@@ -1,15 +1,18 @@
-// Earth Network privacy indexer sync + LCD root verification + public balances.
-// Implements PRIVACY_FORMATS.md §§17–19 (notes format 2, nullifiers, identity tree, handles).
+// Earth Network (earth-3) privacy indexer sync + LCD root verification + public balances.
+// Implements NOTE_FORMAT = 3 (10 fields including cv & out_ciphertext), nullifiers, identity tree, handles.
 
+import { base64 } from "@scure/base";
 import { EARTH_CHAIN_ID, NetworkSettings, UANML, UERTH } from "./config";
-import { frFromHexStrict, frToHex, hexToBytes } from "../crypto/fr";
+import { bytesToHex, frFromHexStrict, frToHex, hexToBytes } from "../crypto/fr";
 import { EarthWalletKeys, deriveIdSecretGeneration } from "../crypto/keys";
 import { PoseidonMerkleTree } from "../crypto/merkle";
 import {
   TAG_LEAF,
   assetId,
+  decryptOutCiphertext,
   decryptStakeNoteV2,
   decryptV1Note,
+  decryptV1NoteWithEsk,
   decryptV2BlindNote,
   noteCm,
   noteNf,
@@ -18,6 +21,20 @@ import {
   stakeNf,
 } from "../crypto/notes";
 import { poseidon2Hash } from "../crypto/poseidon2";
+
+export const EXPECTED_NOTE_FORMAT = 3;
+export const EXPECTED_NOTE_FIELDS = [
+  "position",
+  "height",
+  "cm",
+  "ciphertext",
+  "amount",
+  "owner_pk",
+  "rho",
+  "rcm",
+  "cv",
+  "out_ciphertext",
+] as const;
 
 export interface OwnedPoolNote {
   position: number;
@@ -49,12 +66,25 @@ export interface OwnedStakeNote {
   spent: boolean;
 }
 
+export interface OutgoingNoteRecord {
+  position: number;
+  height: number;
+  denom: string;
+  assetIdHex: string;
+  value: string;
+  recipientEkPubHex: string;
+  eskHex: string;
+  cmHex: string;
+  memoText: string;
+}
+
 export interface ActivityItem {
   id: string;
   kind: "send" | "receive" | "swap" | "shield" | "unshield" | "claim" | "stake" | "vote" | "contract";
   summary: string;
   amountText: string;
   txHash?: string;
+  paymentDisclosure?: string;
   height?: number;
   timestamp: number;
   status: "confirmed" | "pending" | "failed";
@@ -74,6 +104,7 @@ export interface SyncedWalletState {
   identityTreeLeaves: string[];
   stakeTreeLeaves: string[];
   notes: OwnedPoolNote[];
+  outgoingNotes?: OutgoingNoteRecord[];
   stakeNotes: OwnedStakeNote[];
   spentNullifiers: string[];
   spentStakeNullifiers: string[];
@@ -105,6 +136,7 @@ export function emptySyncedState(): SyncedWalletState {
     identityTreeLeaves: [],
     stakeTreeLeaves: [],
     notes: [],
+    outgoingNotes: [],
     stakeNotes: [],
     spentNullifiers: [],
     spentStakeNullifiers: [],
@@ -240,6 +272,7 @@ interface IdentityZeroedPage {
 }
 
 interface StakeNotesPage {
+  format?: number;
   notes: [number, number, string, string][];
   next_pos: number;
   complete: boolean;
@@ -276,11 +309,10 @@ export async function syncWalletWithIndexer(params: {
   }
   const baseUrl = `${network.apiUrl}${status.base}`;
 
-  // Reset trees on genesis switch
+  // Reset all shielded state on genesis switch
   if (state.genesis && state.genesis !== status.genesis) {
     Object.assign(state, emptySyncedState(), {
       publicBalances,
-      activity: state.activity,
     });
   }
   state.genesis = status.genesis;
@@ -288,8 +320,9 @@ export async function syncWalletWithIndexer(params: {
   const noteTree = PoseidonMerkleTree.fromSerializedLeaves(state.noteTreeLeaves);
   const spentSet = new Set(state.spentNullifiers);
   const ownedByPos = new Map(state.notes.map((n) => [n.position, n]));
+  const outgoingByPos = new Map((state.outgoingNotes ?? []).map((n) => [n.position, n]));
 
-  // 3. Sync pool notes (format 2, limit 1000)
+  // 3. Sync pool notes (NOTE_FORMAT = 3, 10 fields, limit 1000)
   const LIMIT = 1000;
   let maxSyncedHeight = state.verifiedHeight;
   while (true) {
@@ -298,8 +331,17 @@ export async function syncWalletWithIndexer(params: {
     const page = await fetchJson<NotesPage>(
       `${baseUrl}/notes?from_pos=${pageStart}&limit=${LIMIT}`,
     );
-    if (page.format !== 2) throw new Error(`Unsupported notes stream format ${page.format}`);
+    if (page.format !== EXPECTED_NOTE_FORMAT) {
+      throw new Error(
+        `Unsupported notes stream format ${page.format} (expected ${EXPECTED_NOTE_FORMAT})`,
+      );
+    }
     const col = Object.fromEntries(page.fields.map((f, i) => [f, i]));
+    for (const f of EXPECTED_NOTE_FIELDS) {
+      if (col[f] === undefined) {
+        throw new Error(`Notes stream missing required field "${f}"`);
+      }
+    }
     const newLeaves: bigint[] = [];
 
     for (const row of page.notes) {
@@ -310,14 +352,16 @@ export async function syncWalletWithIndexer(params: {
       const cm = frFromHexStrict(cmHex);
       newLeaves.push(cm);
 
-      const ctHex = row[col.ciphertext] as string | null;
+      const ctB64 = row[col.ciphertext] as string | null;
       const amountStr = row[col.amount] as string | null;
       const openOwnerHex = row[col.owner_pk] as string | null;
       const openRhoHex = row[col.rho] as string | null;
       const openRcmHex = row[col.rcm] as string | null;
+      const cvHex = row[col.cv] as string | null;
+      const outCtB64 = row[col.out_ciphertext] as string | null;
 
-      if (ctHex) {
-        const ct = hexToBytes(ctHex);
+      if (ctB64) {
+        const ct = base64.decode(ctB64);
         if (amountStr) {
           // v2 blind note
           const parsed = parsePublicAmount(amountStr);
@@ -371,6 +415,33 @@ export async function syncWalletWithIndexer(params: {
                 memoText: dec.memoText,
                 spent: spentSet.has(nfHex),
               });
+            }
+          } else if (cvHex && outCtB64 && ct.length === 217) {
+            // Outgoing note recovery via OVK + Action.out_ciphertext ("earth.out.v1")
+            const openedOut = decryptOutCiphertext({
+              ovk: keys.ovk,
+              outCiphertext: base64.decode(outCtB64),
+              cm,
+              cv: hexToBytes(cvHex),
+              epk: ct.subarray(0, 32),
+            });
+            if (openedOut) {
+              const sent = decryptV1NoteWithEsk(ct, cm, openedOut.recipientEkPub, openedOut.esk);
+              if (sent && sent.value > 0n) {
+                const aHex = frToHex(sent.assetId);
+                const denom = knownDenoms.get(aHex) ?? `asset/${aHex.slice(0, 10)}`;
+                outgoingByPos.set(pos, {
+                  position: pos,
+                  height,
+                  denom,
+                  assetIdHex: aHex,
+                  value: sent.value.toString(),
+                  recipientEkPubHex: bytesToHex(openedOut.recipientEkPub),
+                  eskHex: bytesToHex(openedOut.esk),
+                  cmHex,
+                  memoText: sent.memoText,
+                });
+              }
             }
           }
         }
@@ -429,14 +500,8 @@ export async function syncWalletWithIndexer(params: {
     .sort((a, b) => a.position - b.position)
     .map((n) => ({ ...n, spent: spentSet.has(n.nfHex.toLowerCase()) }));
 
-  // 5. Sync identity tree leaves & check if our idc (any generation) is registered
+  // 5. Sync identity tree leaves & check if our registration leaf is live
   const idTree = PoseidonMerkleTree.fromSerializedLeaves(state.identityTreeLeaves);
-  const candidateIdcs = new Map<string, number>();
-  for (let g = 0; g <= state.identityGeneration + 4; g++) {
-    const sec = deriveIdSecretGeneration(keys.idChildKey, g);
-    const idc = poseidon2Hash([frFromHexStrict("00000000000000000000000000000000000000000000000065617274682e6964"), sec]);
-    candidateIdcs.set(frToHex(idc), g);
-  }
 
   while (true) {
     const pageStart = state.idCursor - (state.idCursor % LIMIT);
@@ -453,7 +518,7 @@ export async function syncWalletWithIndexer(params: {
       idTree.appendLeaves(newLeaves);
       state.idCursor += newLeaves.length;
     }
-    if (!page.complete || page.leaves.length < LIMIT) break;
+    if (page.leaves.length < LIMIT || state.idCursor >= page.size) break;
   }
 
   while (true) {
@@ -498,13 +563,16 @@ export async function syncWalletWithIndexer(params: {
       const page = await fetchJson<StakeNotesPage>(
         `${baseUrl}/stake/notes?from_pos=${pageStart}&limit=${LIMIT}`,
       );
+      if (page.format !== undefined && page.format !== 2) {
+        throw new Error(`Unsupported stake notes stream format ${page.format} (expected 2)`);
+      }
       const newLeaves: bigint[] = [];
-      for (const [pos, height, cmHex, ctHex] of page.notes) {
+      for (const [pos, height, cmHex, ctB64] of page.notes) {
         if (pos < state.stakeNoteCursor) continue;
         const cm = frFromHexStrict(cmHex);
         newLeaves.push(cm);
-        if (ctHex) {
-          const dec = decryptStakeNoteV2(hexToBytes(ctHex), cm, keys.ek, keys.ownerPk);
+        if (ctB64) {
+          const dec = decryptStakeNoteV2(base64.decode(ctB64), cm, keys.ek, keys.ownerPk);
           if (dec) {
             const nfHex = frToHex(stakeNf(keys.nk, dec.rho, pos));
             const aHex = frToHex(dec.assetId);
@@ -560,6 +628,7 @@ export async function syncWalletWithIndexer(params: {
   state.identityTreeLeaves = idTree.serializeLeaves();
   state.stakeTreeLeaves = stakeTree.serializeLeaves();
   state.notes = finalNotes;
+  state.outgoingNotes = Array.from(outgoingByPos.values()).sort((a, b) => a.position - b.position);
   state.stakeNotes = Array.from(ownedStakeByPos.values()).map((n) => ({
     ...n,
     spent: spentStakeSet.has(n.nfHex.toLowerCase()),

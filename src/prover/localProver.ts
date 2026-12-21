@@ -1,6 +1,6 @@
 // Local UltraHonk ZK prover for Earth Network privacy circuits.
 // Uses @noir-lang/noir_js@1.0.0-beta.22 and @aztec/bb.js@5.0.0 with Poseidon2 UltraZKFlavor
-// (exact 14,656-byte proof bodies verified by earth-2's zk/ultrahonk).
+// (exact 14,656-byte proof bodies verified by earth-3's zk/ultrahonk).
 
 import { Barretenberg, UltraHonkBackend } from "@aztec/bb.js";
 import { Noir, type CompiledCircuit, type InputMap } from "@noir-lang/noir_js";

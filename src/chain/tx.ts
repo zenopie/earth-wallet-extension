@@ -1,5 +1,5 @@
-// Earth Network transparent (SIGN_MODE_DIRECT) and shielded private transaction builder + broadcaster.
-// Implements PRIVACY_FORMATS.md §§10–12 + v1.8.0 MsgExecuteContractPrivate.
+// Earth Network (earth-3) transparent (SIGN_MODE_DIRECT) and shielded private transaction builder + broadcaster.
+// Implements PRIVACY_FORMATS.md §§10–12 and MsgExecuteContractPrivate.
 
 import { secp256k1 } from "@noble/curves/secp256k1";
 import { x25519 } from "@noble/curves/ed25519";
@@ -9,6 +9,8 @@ import { EARTH_CHAIN_ID, NetworkSettings, UERTH } from "./config";
 import {
   ProtoAction,
   ProtoBundle,
+  ProtoStakeProof,
+  ProtoWeightedVoteOption,
   encodeAuthInfo,
   encodeCosmosBankSend,
   encodeMsgAddLiquidity,
@@ -22,35 +24,57 @@ import {
   encodeMsgRemoveLiquidityShielded,
   encodeMsgSetCaretaker,
   encodeMsgShield,
+  encodeMsgStakeVote,
   encodeMsgVoteProposal,
   encodeShieldedMsgSend,
   encodeSignDoc,
   encodeSignerInfoDirect,
+  encodeStakeProof,
   encodeTxBody,
   encodeTxRaw,
   encodeWasmExecuteContract,
 } from "./proto";
-import { OwnedPoolNote, SyncedWalletState, fetchLatestBlock } from "./sync";
+import { OwnedPoolNote, SyncedWalletState, fetchKnownDenoms, fetchLatestBlock } from "./sync";
 import {
+  concatBytes,
+  frFromBytesStrict,
   frFromHexStrict,
   frToBytes,
   frToHex,
+  hexToBytes,
   randomBytes,
   randomFr,
+  u32ToBytesBE,
+  u64ToBytesBE,
 } from "../crypto/fr";
-import { bindingKey, pointToBytes, signBinding, valueCommit } from "../crypto/grumpkin";
 import {
+  GrumpkinPoint,
+  bindingKey,
+  isInfinity,
+  pointToBytes,
+  randomizeAK,
+  randomizeASK,
+  signBinding,
+  signSpendAuth,
+  valueCommit,
+} from "../crypto/grumpkin";
+import {
+  DecodedShieldedAddress,
   EarthWalletKeys,
+  decodePaymentDisclosure,
   decodeShieldedAddress,
   decodeTransparentAddress,
   deriveIdSecretGeneration,
+  encodePaymentDisclosure,
 } from "../crypto/keys";
 import { PoseidonMerkleTree } from "../crypto/merkle";
 import {
   TAG_BUNDLE,
   assetId,
   bytesField,
-  encryptV1Note,
+  dummyOutCiphertext,
+  encryptOutCiphertext,
+  encryptV1NoteWithEsk,
   encryptV2BlindNote,
   noteCm,
   noteNf,
@@ -59,6 +83,7 @@ import {
   scopeNullifier,
   signalField,
   utf8Field,
+  verifyPaymentDisclosure,
 } from "../crypto/notes";
 import { poseidon2Hash } from "../crypto/poseidon2";
 import type { CircuitKind } from "../prover/localProver";
@@ -70,6 +95,8 @@ export interface BroadcastResult {
   code: number;
   rawLog: string;
   height?: number;
+  /** Per-transaction `erthpay1...` payment disclosure for outgoing shielded transfers. */
+  paymentDisclosure?: string;
 }
 
 async function fetchAccountInfo(
@@ -361,12 +388,15 @@ interface PlannedSpend {
 
 interface PlannedOutput {
   isDummy: boolean;
+  isPayment: boolean;
   denom: string;
   asset: bigint;
   value: bigint;
   pc: bigint;
   cm: bigint;
   ciphertext: Uint8Array;
+  recipient?: DecodedShieldedAddress;
+  esk?: Uint8Array;
 }
 
 interface PlannedBundle {
@@ -375,7 +405,10 @@ interface PlannedBundle {
     spend: PlannedSpend;
     output: PlannedOutput;
     rcv: bigint;
-    cv: { x: bigint; y: bigint };
+    cv: GrumpkinPoint;
+    alpha: bigint;
+    rk: GrumpkinPoint;
+    outCiphertext: Uint8Array;
   }>;
   balances: Array<{ denom: string; amount: bigint }>;
   digest: bigint;
@@ -403,6 +436,113 @@ function selectNotes(available: OwnedPoolNote[], denom: string, needed: bigint):
   return chosen;
 }
 
+/**
+ * earth-3 Bundle.Digest():
+ * H(TAG_BUNDLE, N, [anchor, nf, cm, cv.x, cv.y, rk.x, rk.y, Bytes(ct), Bytes(out_ct)]..., M, [AssetID(denom), amount]...).
+ */
+export function computeProtoBundleDigest(bundle: ProtoBundle): bigint {
+  const fields: bigint[] = [TAG_BUNDLE, BigInt(bundle.actions.length)];
+  for (const a of bundle.actions) {
+    if (a.cv.length !== 64) throw new Error("cv must be 64 bytes");
+    if (a.rk.length !== 64) throw new Error("rk must be 64 bytes");
+    fields.push(
+      frFromBytesStrict(a.anchor),
+      frFromBytesStrict(a.nullifier),
+      frFromBytesStrict(a.commitment),
+      frFromBytesStrict(a.cv.subarray(0, 32)),
+      frFromBytesStrict(a.cv.subarray(32, 64)),
+      frFromBytesStrict(a.rk.subarray(0, 32)),
+      frFromBytesStrict(a.rk.subarray(32, 64)),
+      bytesField(a.ciphertext),
+      bytesField(a.outCiphertext),
+    );
+  }
+  fields.push(BigInt(bundle.balances.length));
+  for (const b of bundle.balances) {
+    fields.push(assetId(b.denom), b.amount);
+  }
+  return poseidon2Hash(fields);
+}
+
+/**
+ * earth-3 StakeFields (22 fields): appends rk_x, rk_y after pending_exposed.
+ */
+export function computeStakeFields(p: ProtoStakeProof): bigint[] {
+  const fieldOrZero = (b?: Uint8Array) => (!b || b.length === 0 ? 0n : frFromBytesStrict(b));
+  const rkX = p.rk.length === 64 ? fieldOrZero(p.rk.subarray(0, 32)) : 0n;
+  const rkY = p.rk.length === 64 ? fieldOrZero(p.rk.subarray(32, 64)) : 0n;
+  return [
+    fieldOrZero(p.anchor),
+    fieldOrZero(p.nullifiers[0]),
+    fieldOrZero(p.nullifiers[1]),
+    fieldOrZero(p.commitment),
+    bytesField(p.ciphertext),
+    fieldOrZero(p.creditNullifier),
+    fieldOrZero(p.creditCommitment),
+    bytesField(p.creditCiphertext),
+    p.clearBefore,
+    fieldOrZero(p.debtRoot),
+    fieldOrZero(p.groundworksTags[0]),
+    fieldOrZero(p.groundworksTags[1]),
+    fieldOrZero(p.creditGroundworksTag),
+    fieldOrZero(p.voteTag),
+    p.voteWeight,
+    fieldOrZero(p.creditVoteTag),
+    p.creditVoteWeight,
+    fieldOrZero(p.pendingKey),
+    p.pendingTime,
+    p.pendingExposed,
+    rkX,
+    rkY,
+  ];
+}
+
+function encodeVoteOptionsBytes(options: ProtoWeightedVoteOption[]): Uint8Array {
+  const utf8 = new TextEncoder();
+  const parts: Uint8Array[] = [];
+  for (const o of options) {
+    const wBytes = utf8.encode(o.weight);
+    parts.push(u64ToBytesBE(o.option), u32ToBytesBE(wBytes.length), wBytes);
+  }
+  return concatBytes(...parts);
+}
+
+/**
+ * earth-3 MsgStakeVote.SighashFields: inserts rk_x, rk_y after debt_root and before vintage.
+ */
+export function computeStakeVoteSighashFields(params: {
+  proposalId: bigint;
+  validator: string;
+  options: ProtoWeightedVoteOption[];
+  weight: bigint;
+  voteNullifiers: Uint8Array[];
+  debtRoot: Uint8Array;
+  rk: Uint8Array;
+  vintage?: number;
+}): bigint[] {
+  if (params.voteNullifiers.length !== 2) {
+    throw new Error("MsgStakeVote requires exactly 2 vote nullifiers");
+  }
+  if (params.rk.length !== 64) {
+    throw new Error("MsgStakeVote rk must be 64 bytes");
+  }
+  const fields: bigint[] = [
+    params.proposalId,
+    utf8Field(params.validator),
+    bytesField(encodeVoteOptionsBytes(params.options)),
+    params.weight,
+    frFromBytesStrict(params.voteNullifiers[0]),
+    frFromBytesStrict(params.voteNullifiers[1]),
+    frFromBytesStrict(params.debtRoot),
+    frFromBytesStrict(params.rk.subarray(0, 32)),
+    frFromBytesStrict(params.rk.subarray(32, 64)),
+  ];
+  if (params.vintage && params.vintage !== 0) {
+    fields.push(BigInt(params.vintage));
+  }
+  return fields;
+}
+
 function computeBundleDigest(bundle: PlannedBundle): bigint {
   const fields: bigint[] = [TAG_BUNDLE, BigInt(bundle.actions.length)];
   for (const a of bundle.actions) {
@@ -412,7 +552,10 @@ function computeBundleDigest(bundle: PlannedBundle): bigint {
       a.output.cm,
       a.cv.x,
       a.cv.y,
+      a.rk.x,
+      a.rk.y,
       bytesField(a.output.ciphertext),
+      bytesField(a.outCiphertext),
     );
   }
   fields.push(BigInt(bundle.balances.length));
@@ -420,6 +563,16 @@ function computeBundleDigest(bundle: PlannedBundle): bigint {
     fields.push(assetId(b.denom), b.amount);
   }
   return poseidon2Hash(fields);
+}
+
+function randomNonZeroAlpha(ask: bigint, ak: GrumpkinPoint): { alpha: bigint; rk: GrumpkinPoint } {
+  while (true) {
+    const alpha = randomFr();
+    const rsk = randomizeASK(ask, alpha);
+    if (rsk === 0n) continue;
+    const rk = randomizeAK(ak, alpha);
+    if (!isInfinity(rk)) return { alpha, rk };
+  }
 }
 
 function planBundle(params: {
@@ -456,7 +609,7 @@ function planBundle(params: {
     const asset = assetId(p.denom);
     const pc = notePc(dest.ownerPk, rho, rcm);
     const cm = noteCm(asset, p.value, pc);
-    const ct = encryptV1Note({
+    const { ciphertext: ct, esk } = encryptV1NoteWithEsk({
       ekPub: dest.ekPub,
       assetId: asset,
       value: p.value,
@@ -465,7 +618,18 @@ function planBundle(params: {
       cm,
       memo: p.memo ?? "",
     });
-    outputs.push({ isDummy: false, denom: p.denom, asset, value: p.value, pc, cm, ciphertext: ct });
+    outputs.push({
+      isDummy: false,
+      isPayment: true,
+      denom: p.denom,
+      asset,
+      value: p.value,
+      pc,
+      cm,
+      ciphertext: ct,
+      recipient: dest,
+      esk,
+    });
   }
 
   for (const [denom, needed] of neededByDenom.entries()) {
@@ -496,7 +660,7 @@ function planBundle(params: {
       const rcm = randomFr();
       const pc = notePc(params.keys.ownerPk, rho, rcm);
       const cm = noteCm(asset, change, pc);
-      const ct = encryptV1Note({
+      const { ciphertext: ct, esk } = encryptV1NoteWithEsk({
         ekPub: params.keys.ekPub,
         assetId: asset,
         value: change,
@@ -504,7 +668,18 @@ function planBundle(params: {
         rcm,
         cm,
       });
-      outputs.push({ isDummy: false, denom, asset, value: change, pc, cm, ciphertext: ct });
+      outputs.push({
+        isDummy: false,
+        isPayment: false,
+        denom,
+        asset,
+        value: change,
+        pc,
+        cm,
+        ciphertext: ct,
+        recipient: { ownerPk: params.keys.ownerPk, ekPub: params.keys.ekPub },
+        esk,
+      });
     }
   }
 
@@ -536,7 +711,7 @@ function planBundle(params: {
     const dummyEkPub = x25519.getPublicKey(randomBytes(32));
     const pc = notePc(dummyPk, rho, rcm);
     const cm = noteCm(erthAsset, 0n, pc);
-    const ct = encryptV1Note({
+    const { ciphertext: ct } = encryptV1NoteWithEsk({
       ekPub: dummyEkPub,
       assetId: erthAsset,
       value: 0n,
@@ -544,14 +719,35 @@ function planBundle(params: {
       rcm,
       cm,
     });
-    outputs.push({ isDummy: true, denom: UERTH, asset: erthAsset, value: 0n, pc, cm, ciphertext: ct });
+    outputs.push({
+      isDummy: true,
+      isPayment: false,
+      denom: UERTH,
+      asset: erthAsset,
+      value: 0n,
+      pc,
+      cm,
+      ciphertext: ct,
+    });
   }
 
   const actions = spends.map((spend, i) => {
     const output = outputs[i];
     const rcv = randomFr();
     const cv = valueCommit(spend.asset, spend.value, output.asset, output.value, rcv);
-    return { spend, output, rcv, cv };
+    const { alpha, rk } = randomNonZeroAlpha(params.keys.ask, params.keys.ak);
+    const outCiphertext =
+      !output.isDummy && output.recipient && output.esk
+        ? encryptOutCiphertext({
+            ovk: params.keys.ovk,
+            recipientEkPub: output.recipient.ekPub,
+            esk: output.esk,
+            cm: output.cm,
+            cv: pointToBytes(cv),
+            epk: output.ciphertext.subarray(0, 32),
+          })
+        : dummyOutCiphertext();
+    return { spend, output, rcv, cv, alpha, rk, outCiphertext };
   });
 
   const balances = Object.entries(params.releases)
@@ -579,6 +775,9 @@ async function proveBundle(
 
   for (const a of bundle.actions) {
     const inputs = {
+      ak_x: fieldHex(keys.ak.x),
+      ak_y: fieldHex(keys.ak.y),
+      alpha: fieldHex(a.alpha),
       nk: fieldHex(keys.nk),
       s_asset: fieldHex(a.spend.asset),
       s_value: a.spend.value.toString(),
@@ -595,9 +794,13 @@ async function proveBundle(
       cm_out: fieldHex(a.output.cm),
       cv_x: fieldHex(a.cv.x),
       cv_y: fieldHex(a.cv.y),
+      rk_x: fieldHex(a.rk.x),
+      rk_y: fieldHex(a.rk.y),
       sighash: fieldHex(sighash),
     };
     const proof = await prove("action", inputs);
+    const rsk = randomizeASK(keys.ask, a.alpha);
+    const spendAuthSig = signSpendAuth(rsk, sighash, randomBytes(32));
     rcvs.push(a.rcv);
     protoActions.push({
       anchor: frToBytes(bundle.anchor),
@@ -606,6 +809,9 @@ async function proveBundle(
       cv: pointToBytes(a.cv),
       ciphertext: a.output.ciphertext,
       proof,
+      rk: pointToBytes(a.rk),
+      spendAuthSig,
+      outCiphertext: a.outCiphertext,
     });
   }
 
@@ -717,7 +923,7 @@ export async function sendShieldedOrUnshield(params: {
     fee,
   });
 
-  return broadcastUnsignedPrivateTx({
+  const res = await broadcastUnsignedPrivateTx({
     network: params.network,
     typeUrl,
     msgBytes,
@@ -726,6 +932,21 @@ export async function sendShieldedOrUnshield(params: {
     timeoutHeight,
     memo,
   });
+
+  if (!isUnshield && res.txHash && /^[0-9a-fA-F]{64}$/.test(res.txHash)) {
+    const payIdx = planned.actions.findIndex((a) => a.output.isPayment && a.output.recipient && a.output.esk);
+    if (payIdx !== -1) {
+      const out = planned.actions[payIdx].output;
+      res.paymentDisclosure = encodePaymentDisclosure({
+        txHash: hexToBytes(res.txHash),
+        actionIndex: payIdx,
+        recipient: out.recipient!,
+        esk: out.esk!,
+      });
+    }
+  }
+
+  return res;
 }
 
 export async function swapShielded(params: {
@@ -1207,5 +1428,89 @@ export async function claimAnmlDaysPrivate(params: {
   });
 }
 
-// Re-export helpers for shielded LP actions
-export { encodeMsgAddLiquidityShielded, encodeMsgRemoveLiquidityShielded };
+// MARK: - Per-Transaction Payment Disclosure On-Chain Verification (`erthpay1...`)
+
+export interface VerifiedPaymentDisclosure {
+  txHash: string;
+  actionIndex: number;
+  recipientAddress: string;
+  denom: string;
+  assetIdHex: string;
+  value: string;
+  memoText: string;
+}
+
+/**
+ * Decodes an `erthpay1...` payment disclosure, fetches the transaction from LCD,
+ * extracts the target action's `(commitment, ciphertext)`, and cryptographically
+ * verifies the payment without requiring any viewing key.
+ */
+export async function verifyPaymentDisclosureOnChain(
+  disclosureStr: string,
+  network: NetworkSettings,
+): Promise<VerifiedPaymentDisclosure> {
+  const decoded = decodePaymentDisclosure(disclosureStr);
+  const txHashHex = Array.from(decoded.txHash, (b) => b.toString(16).padStart(2, "0")).join("");
+  const [txRes, knownDenoms] = await Promise.all([
+    fetch(`${network.lcdUrl}/cosmos/tx/v1beta1/txs/${txHashHex}`),
+    fetchKnownDenoms(network.lcdUrl),
+  ]);
+  if (!txRes.ok) {
+    throw new Error(`Transaction ${txHashHex.slice(0, 12)}… not found on chain (HTTP ${txRes.status})`);
+  }
+  const data = (await txRes.json()) as {
+    tx_response?: { code?: number; txhash?: string; raw_log?: string };
+    tx?: {
+      body?: {
+        messages?: Array<{
+          bundle?: { actions?: Array<{ commitment?: string; ciphertext?: string }> };
+          fee?: { actions?: Array<{ commitment?: string; ciphertext?: string }> };
+        }>;
+      };
+    };
+  };
+  if (!data.tx_response || data.tx_response.code !== 0) {
+    throw new Error(
+      `Transaction ${txHashHex.slice(0, 12)}… failed on chain (code ${data.tx_response?.code ?? "unknown"})`,
+    );
+  }
+  if (data.tx_response.txhash && data.tx_response.txhash.toLowerCase() !== txHashHex.toLowerCase()) {
+    throw new Error("On-chain transaction hash mismatch");
+  }
+  const msgs = data.tx?.body?.messages ?? [];
+  const allActions: Array<{ commitment?: string; ciphertext?: string }> = [];
+  for (const m of msgs) {
+    if (Array.isArray(m.bundle?.actions)) allActions.push(...m.bundle.actions);
+    if (Array.isArray(m.fee?.actions)) allActions.push(...m.fee.actions);
+  }
+  const action = allActions[decoded.actionIndex];
+  if (!action?.commitment || !action?.ciphertext) {
+    throw new Error(`Action #${decoded.actionIndex} not found in transaction`);
+  }
+  const cmBytes = base64.decode(action.commitment);
+  const ctBytes = base64.decode(action.ciphertext);
+  const cm = frFromBytesStrict(cmBytes);
+  const verified = verifyPaymentDisclosure(decoded, ctBytes, cm);
+  if (!verified) {
+    throw new Error("Payment disclosure failed cryptographic verification against on-chain action");
+  }
+  const assetIdHex = frToHex(verified.assetId);
+  const denom = knownDenoms.get(assetIdHex) ?? `asset/${assetIdHex.slice(0, 10)}`;
+  return {
+    txHash: txHashHex,
+    actionIndex: decoded.actionIndex,
+    recipientAddress: decoded.recipientAddress,
+    denom,
+    assetIdHex,
+    value: verified.value.toString(),
+    memoText: verified.memoText,
+  };
+}
+
+// Re-export helpers for shielded LP & staking actions
+export {
+  encodeMsgAddLiquidityShielded,
+  encodeMsgRemoveLiquidityShielded,
+  encodeMsgStakeVote,
+  encodeStakeProof,
+};

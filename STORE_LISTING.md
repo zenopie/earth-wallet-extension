@@ -1,6 +1,6 @@
 # Earth Wallet — Chrome Web Store Listing Kit
 
-Upload file: `earth-wallet-extension-v1.0.0.zip`  
+Build & package upload zip: `npm run build && (cd dist && zip -r ../earth-wallet-extension-earth3.zip .)`  
 Store assets folder: `store-assets/`
 
 ---
@@ -9,10 +9,10 @@ Store assets folder: `store-assets/`
 
 - **Item Name:** `Earth Wallet`
 - **Short Description (132 chars max):**
-  `Private-by-default wallet for Earth Network (earth-2). Shielded ERTH, ANML, local zero-knowledge proofs, swaps, and governance.`
+  `Private-by-default wallet for Earth Network (earth-3). Shielded ERTH, ANML, viewing keys, local ZK proofs, swaps, and governance.`
 - **Detailed Description:**
   ```
-  Earth Wallet is the official non-custodial browser wallet for Earth Network (earth-2).
+  Earth Wallet is the official non-custodial browser wallet for Earth Network (earth-3).
 
   Features:
   • Private by default — hold and send shielded ERTH and ANML (erthz1…) alongside public ERTH (earth1…).
@@ -39,7 +39,7 @@ Store assets folder: `store-assets/`
 ## 2. Privacy Tab
 
 - **Single Purpose Description:**
-  `Non-custodial cryptocurrency wallet and local zero-knowledge prover for the Earth Network (earth-2), enabling users to manage public and shielded balances and approve transactions on Earth web applications.`
+  `Non-custodial cryptocurrency wallet and local zero-knowledge prover for the Earth Network (earth-3), enabling users to manage public and shielded balances and approve transactions on Earth web applications.`
 
 - **Permission Justifications:**
   - **`storage`:** `Stores the user's AES-GCM-256 encrypted recovery vault, synced shielded note cache, connected site origins, and custom node URLs locally in the browser.`

@@ -5,6 +5,8 @@ export {};
 const REQ_SOURCE = "earth-wallet-inpage";
 const RES_SOURCE = "earth-wallet-content";
 
+const targetOrigin = window.location.origin !== "null" ? window.location.origin : "*";
+
 window.addEventListener("message", (event) => {
   if (event.source !== window) return;
   const msg = event.data;
@@ -13,7 +15,6 @@ window.addEventListener("message", (event) => {
   chrome.runtime.sendMessage(
     {
       type: "DAPP_REQUEST",
-      origin: window.location.origin,
       title: document.title || window.location.hostname,
       method: msg.method,
       params: msg.params,
@@ -29,7 +30,7 @@ window.addEventListener("message", (event) => {
             ok: false,
             error: lastErr.message || "Earth Wallet extension unavailable",
           },
-          "*",
+          targetOrigin,
         );
         return;
       }
@@ -42,7 +43,7 @@ window.addEventListener("message", (event) => {
           result: response?.result,
           error: response?.error,
         },
-        "*",
+        targetOrigin,
       );
     },
   );
@@ -57,7 +58,7 @@ chrome.runtime.onMessage.addListener((message) => {
         event: message.event,
         payload: message.payload,
       },
-      "*",
+      targetOrigin,
     );
   }
 });

@@ -1,6 +1,8 @@
 // BN254 scalar field Fr arithmetic and byte/hex helpers.
 // Matches Earth chain zk/poseidon2 & PRIVACY_FORMATS.md §1.
 
+import { randomBytes as nobleRandomBytes } from "@noble/hashes/utils";
+
 export const FR_MODULUS =
   21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 
@@ -142,9 +144,7 @@ export function concatBytes(...arrays: Uint8Array[]): Uint8Array {
 }
 
 export function randomBytes(length: number): Uint8Array {
-  const out = new Uint8Array(length);
-  crypto.getRandomValues(out);
-  return out;
+  return nobleRandomBytes(length);
 }
 
 export function randomFr(): bigint {

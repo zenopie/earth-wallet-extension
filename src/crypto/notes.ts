@@ -37,12 +37,15 @@ export const TAG_STATETAG = frTag("earth.statetag");
 const SALT_V1 = new TextEncoder().encode("earth.note.v1");
 const SALT_V2 = new TextEncoder().encode("earth.note.v2");
 const SALT_STAKE_V2 = new TextEncoder().encode("earth.stake.v2");
+const SALT_OUT_V1 = new TextEncoder().encode("earth.out.v1");
 const ZERO_NONCE = new Uint8Array(12);
 
 export const MAX_NOTE_VALUE = (1n << 63n) - 1n;
 export const V1_CIPHERTEXT_BYTES = 217;
 export const V2_CIPHERTEXT_BYTES = 177;
 export const STAKE_V2_CIPHERTEXT_BYTES = 201;
+export const OUT_PLAINTEXT_BYTES = 64;
+export const OUT_CIPHERTEXT_BYTES = 80;
 
 export function bytesField(bytes: Uint8Array): bigint {
   const fields: bigint[] = [TAG_BYTES, BigInt(bytes.length)];
@@ -143,7 +146,7 @@ export interface DecryptedV1Note {
   memoText: string;
 }
 
-export function encryptV1Note(params: {
+export function encryptV1NoteWithEsk(params: {
   ekPub: Uint8Array;
   assetId: bigint;
   value: bigint;
@@ -152,8 +155,11 @@ export function encryptV1Note(params: {
   cm: bigint;
   memo?: Uint8Array | string;
   esk?: Uint8Array;
-}): Uint8Array {
-  const esk = params.esk ?? randomBytes(32);
+}): { ciphertext: Uint8Array; esk: Uint8Array } {
+  if (params.value < 0n || params.value > MAX_NOTE_VALUE) {
+    throw new Error("Note value out of u63 range");
+  }
+  const esk = params.esk ? new Uint8Array(params.esk) : randomBytes(32);
   const epk = x25519.getPublicKey(esk);
   const shared = x25519.getSharedSecret(esk, params.ekPub);
   if (isAllZero(shared)) throw new Error("Low-order recipient public key");
@@ -167,7 +173,36 @@ export function encryptV1Note(params: {
     padMemo64(params.memo),
   );
   const sealed = chacha20poly1305(key, ZERO_NONCE).encrypt(pt);
-  return concatBytes(epk, sealed);
+  return { ciphertext: concatBytes(epk, sealed), esk };
+}
+
+export function encryptV1Note(params: {
+  ekPub: Uint8Array;
+  assetId: bigint;
+  value: bigint;
+  rho: bigint;
+  rcm: bigint;
+  cm: bigint;
+  memo?: Uint8Array | string;
+  esk?: Uint8Array;
+}): Uint8Array {
+  return encryptV1NoteWithEsk(params).ciphertext;
+}
+
+function parseV1Plaintext(pt: Uint8Array): DecryptedV1Note | null {
+  if (pt.length !== 169 || pt[0] !== 0x01) return null;
+  try {
+    const asset = frFromBytesStrict(pt.subarray(1, 33));
+    const value = bytesToBigIntBE(pt.subarray(33, 41));
+    if (value > MAX_NOTE_VALUE) return null;
+    const rho = frFromBytesStrict(pt.subarray(41, 73));
+    const rcm = frFromBytesStrict(pt.subarray(73, 105));
+    const memoBytes = pt.slice(105, 169);
+    const memoText = new TextDecoder().decode(trimTrailingZeros(memoBytes));
+    return { assetId: asset, value, rho, rcm, memoBytes, memoText };
+  } catch {
+    return null;
+  }
 }
 
 export function decryptV1Note(
@@ -192,21 +227,127 @@ export function decryptV1Note(
   } catch {
     return null;
   }
-  if (pt.length !== 169 || pt[0] !== 0x01) return null;
+  const note = parseV1Plaintext(pt);
+  if (!note) return null;
+  const pc = notePc(ownerPk, note.rho, note.rcm);
+  if (noteCm(note.assetId, note.value, pc) !== cm) return null;
+  return note;
+}
+
+// MARK: - Outgoing Viewing Ciphertext ("earth.out.v1", 80 bytes) & Payment Disclosure Verification
+
+function deriveOutKey(
+  ovk: Uint8Array,
+  cm: bigint,
+  cv: Uint8Array,
+  epk: Uint8Array,
+): Uint8Array {
+  if (ovk.length !== 32 || cv.length !== 64 || epk.length !== 32) {
+    throw new Error("Invalid out_ciphertext key derivation inputs");
+  }
+  const info = concatBytes(frToBytes(cm), cv, epk);
+  return hkdf(sha256, ovk, SALT_OUT_V1, info, 32);
+}
+
+/**
+ * Encrypts `recipient_ek_pub(32) || esk(32)` under `ovk`, bound to `cm(32) || cv(64) || epk(32)`.
+ * Returns 80 bytes (64-byte plaintext + 16-byte Poly1305 tag).
+ */
+export function encryptOutCiphertext(params: {
+  ovk: Uint8Array;
+  recipientEkPub: Uint8Array;
+  esk: Uint8Array;
+  cm: bigint;
+  cv: Uint8Array;
+  epk: Uint8Array;
+}): Uint8Array {
+  if (params.recipientEkPub.length !== 32 || params.esk.length !== 32) {
+    throw new Error("recipientEkPub and esk must be 32 bytes");
+  }
+  const key = deriveOutKey(params.ovk, params.cm, params.cv, params.epk);
+  const pt = concatBytes(params.recipientEkPub, params.esk);
+  return chacha20poly1305(key, ZERO_NONCE).encrypt(pt);
+}
+
+/** 80 indistinguishable random bytes for a dummy action's out_ciphertext. */
+export function dummyOutCiphertext(): Uint8Array {
+  return randomBytes(OUT_CIPHERTEXT_BYTES);
+}
+
+/** Attempts to open an 80-byte Action.out_ciphertext with `ovk`; returns null if not ours. */
+export function decryptOutCiphertext(params: {
+  ovk: Uint8Array;
+  outCiphertext: Uint8Array;
+  cm: bigint;
+  cv: Uint8Array;
+  epk: Uint8Array;
+}): { recipientEkPub: Uint8Array; esk: Uint8Array } | null {
+  if (params.outCiphertext.length !== OUT_CIPHERTEXT_BYTES) return null;
+  let key: Uint8Array;
   try {
-    const asset = frFromBytesStrict(pt.subarray(1, 33));
-    const value = bytesToBigIntBE(pt.subarray(33, 41));
-    if (value > MAX_NOTE_VALUE) return null;
-    const rho = frFromBytesStrict(pt.subarray(41, 73));
-    const rcm = frFromBytesStrict(pt.subarray(73, 105));
-    const pc = notePc(ownerPk, rho, rcm);
-    if (noteCm(asset, value, pc) !== cm) return null;
-    const memoBytes = pt.slice(105, 169);
-    const memoText = new TextDecoder().decode(trimTrailingZeros(memoBytes));
-    return { assetId: asset, value, rho, rcm, memoBytes, memoText };
+    key = deriveOutKey(params.ovk, params.cm, params.cv, params.epk);
   } catch {
     return null;
   }
+  let pt: Uint8Array;
+  try {
+    pt = chacha20poly1305(key, ZERO_NONCE).decrypt(params.outCiphertext);
+  } catch {
+    return null;
+  }
+  if (pt.length !== OUT_PLAINTEXT_BYTES) return null;
+  return { recipientEkPub: pt.slice(0, 32), esk: pt.slice(32, 64) };
+}
+
+/**
+ * Opens a v1 note ciphertext using the sender's ephemeral secret `esk` and `recipientEkPub`,
+ * verifying `X25519(esk, G) == epk` (used by OVK outgoing recovery and `erthpay1...` verification).
+ */
+export function decryptV1NoteWithEsk(
+  ct: Uint8Array,
+  cm: bigint,
+  recipientEkPub: Uint8Array,
+  esk: Uint8Array,
+): DecryptedV1Note | null {
+  if (ct.length !== V1_CIPHERTEXT_BYTES || recipientEkPub.length !== 32 || esk.length !== 32) {
+    return null;
+  }
+  const epk = ct.subarray(0, 32);
+  if (isAllZero(epk)) return null;
+  let derivedEpk: Uint8Array;
+  let shared: Uint8Array;
+  try {
+    derivedEpk = x25519.getPublicKey(esk);
+    if (!eqBytes(derivedEpk, epk)) return null;
+    shared = x25519.getSharedSecret(esk, recipientEkPub);
+  } catch {
+    return null;
+  }
+  if (isAllZero(shared)) return null;
+  const key = hkdf(sha256, shared, SALT_V1, concatBytes(epk, frToBytes(cm)), 32);
+  let pt: Uint8Array;
+  try {
+    pt = chacha20poly1305(key, ZERO_NONCE).decrypt(ct.subarray(32));
+  } catch {
+    return null;
+  }
+  return parseV1Plaintext(pt);
+}
+
+/**
+ * Verifies a decoded per-transaction `erthpay1...` payment disclosure against an on-chain
+ * action's `(ciphertext, cm)`: verifies `esk` matches `epk`, decrypts the note, and asserts
+ * `cm == CM(asset, value, PC(recipient.ownerPk, rho, rcm))`.
+ */
+export function verifyPaymentDisclosure(
+  disclosure: { recipient: { ownerPk: bigint; ekPub: Uint8Array }; esk: Uint8Array },
+  ciphertext: Uint8Array,
+  cm: bigint,
+): DecryptedV1Note | null {
+  const note = decryptV1NoteWithEsk(ciphertext, cm, disclosure.recipient.ekPub, disclosure.esk);
+  if (!note) return null;
+  const pc = notePc(disclosure.recipient.ownerPk, note.rho, note.rcm);
+  return noteCm(note.assetId, note.value, pc) === cm ? note : null;
 }
 
 // MARK: - v2 Blind Note Ciphertext (177 bytes)

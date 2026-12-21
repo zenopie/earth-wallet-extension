@@ -1,27 +1,53 @@
-// Golden vector tests directly from PRIVACY_FORMATS.md §§1–6 and §10.
+// Canonical earth-3 Cryptography & Orchard-grade Viewing Key tests.
 import { describe, expect, it } from "vitest";
-import { bytesToHex, frFromHexStrict, frToHex, hexToBytes } from "./fr";
+import { bytesToHex, frFromHexStrict, frToBytes, frToHex, hexToBytes } from "./fr";
 import { poseidon2Hash } from "./poseidon2";
 import {
+  GRUMPKIN_INFINITY,
+  GRUMPKIN_N,
+  TAG_SPEND_G,
   bindingKey,
+  grumpkinGSpend,
   grumpkinR,
+  hashToPoint,
+  isOnCurve,
   pointMul,
+  pointToBytes,
+  randomizeAK,
+  randomizeASK,
   signBinding,
+  signSpendAuth,
+  spendAuthKey,
   valueCommit,
   verifyBinding,
+  verifySpendAuth,
 } from "./grumpkin";
 import {
+  TAG_OWNER,
+  decodeFullViewingKey,
+  decodeIncomingViewingKey,
+  decodeOutgoingViewingKey,
+  decodePaymentDisclosure,
   decodeShieldedAddress,
   deriveIdSecretGeneration,
   deriveKeysFromMnemonic,
+  encodeFullViewingKey,
+  encodePaymentDisclosure,
+  encodeShieldedAddress,
+  ownerPkFromAkNk,
 } from "./keys";
 import {
+  OUT_CIPHERTEXT_BYTES,
   assetId,
+  decryptOutCiphertext,
   decryptStakeNoteV2,
   decryptV1Note,
+  decryptV1NoteWithEsk,
   decryptV2BlindNote,
+  dummyOutCiphertext,
+  encryptOutCiphertext,
   encryptStakeNoteV2,
-  encryptV1Note,
+  encryptV1NoteWithEsk,
   encryptV2BlindNote,
   noteCm,
   notePc,
@@ -29,22 +55,41 @@ import {
   stakeCm,
   stakeLabel,
   stakeSpc,
+  verifyPaymentDisclosure,
 } from "./notes";
 import { PoseidonMerkleTree } from "./merkle";
+import {
+  computeProtoBundleDigest,
+  computeStakeFields,
+  computeStakeVoteSighashFields,
+} from "../chain/tx";
+import { encodeAction, encodeMsgStakeVote, encodeStakeProof } from "../chain/proto";
 import { x25519 } from "@noble/curves/ed25519";
 
 const ABANDON_MNEMONIC =
   "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
-describe("Earth Network Cryptography Golden Vectors", () => {
-  it("matches AssetID('uerth') golden vector (§1)", () => {
+describe("Earth Network (earth-3) Cryptography & Viewing Keys", () => {
+  it("matches AssetID('uerth') and G_SPEND canonical constants", () => {
     expect(frToHex(assetId("uerth"))).toBe(
       "0ad44a14c7205c61e39db2c64b79005ffb14a2a927977e8cda2208be2e3fe54c",
     );
+
+    const { point, ctr } = hashToPoint(TAG_SPEND_G, 0n);
+    expect(ctr).toBe(0);
+    expect(frToHex(point.x)).toBe(
+      "2b484d8b090a9daa84cd3ef668487e4da10a2c9554796636bf5a80e59436d031",
+    );
+    expect(frToHex(point.y)).toBe(
+      "0b11f4a0cb6acc0a44e19fc9bf178291011a67ac375bf1f6aae67a35d5fa90d0",
+    );
+    expect(grumpkinGSpend()).toEqual(point);
+    expect(isOnCurve(point)).toBe(true);
   });
 
-  it("matches key derivation, identity generations, and shielded address goldens (§2, §3)", () => {
+  it("matches earth-3 HD key hierarchy, 4-element owner_pk, and sub-account isolation", () => {
     const keys = deriveKeysFromMnemonic(ABANDON_MNEMONIC);
+    expect(keys.account).toBe(0);
     expect(frToHex(keys.idSecret)).toBe(
       "059b96926ae7a563f2ddeb6fe425a6ccdd1c267f1d06d92457f1b6dba741fcba",
     );
@@ -63,53 +108,222 @@ describe("Earth Network Cryptography Golden Vectors", () => {
     expect(frToHex(deriveIdSecretGeneration(keys.idChildKey, 3))).toBe(
       "0aa6bcc31d78717aab7c87ba4b8d88f785842444a48cc229ef673233400bd084",
     );
-    expect(keys.shieldedAddress).toBe(
-      "erthz1qyh7prm54w0lu9ymzm3dtpm3r3juewetjuu8675hw0gpu5hywx4ll33j03sqfqzdec0ad2rke8ycxgzvkfg4q7ja4zhgghjjeh59s4mn9gwhg2",
-    );
+
+    // 4-element owner_pk = Poseidon2([TAG_OWNER, ak.x, ak.y, nk])
+    expect(keys.ak).toEqual(spendAuthKey(keys.ask));
+    expect(isOnCurve(keys.ak)).toBe(true);
+    expect(keys.ownerPk).toBe(poseidon2Hash([TAG_OWNER, keys.ak.x, keys.ak.y, keys.nk]));
+    expect(keys.ownerPk).toBe(ownerPkFromAkNk(keys.ak, keys.nk));
+    expect(keys.ownerPk).not.toBe(poseidon2Hash([TAG_OWNER, keys.nk]));
+
+    // Shielded address round-trip (65B -> 116 chars)
+    expect(keys.shieldedAddress.startsWith("erthz1")).toBe(true);
+    expect(keys.shieldedAddress.length).toBe(116);
     const decoded = decodeShieldedAddress(keys.shieldedAddress);
     expect(decoded.ownerPk).toBe(keys.ownerPk);
     expect(bytesToHex(decoded.ekPub)).toBe(bytesToHex(keys.ekPub));
     expect(keys.address.startsWith("earth1")).toBe(true);
+
+    // HD sub-account isolation
+    const sub1 = deriveKeysFromMnemonic(ABANDON_MNEMONIC, 1);
+    expect(sub1.account).toBe(1);
+    expect(sub1.shieldedAddress).not.toBe(keys.shieldedAddress);
+    expect(sub1.ak).not.toEqual(keys.ak);
+    expect(sub1.nk).not.toBe(keys.nk);
+    expect(bytesToHex(sub1.ovk)).not.toBe(bytesToHex(keys.ovk));
+    expect(sub1.fullViewingKey).not.toBe(keys.fullViewingKey);
   });
 
-  it("matches v1 note encryption & decryption golden (§5)", () => {
+  it("round-trips and validates erthfvk1, erthivk1, erthovk1, and erthpay1 (BIP-350 bech32m)", () => {
     const keys = deriveKeysFromMnemonic(ABANDON_MNEMONIC);
+
+    expect(keys.fullViewingKey.startsWith("erthfvk1")).toBe(true);
+    expect(keys.incomingViewingKey.startsWith("erthivk1")).toBe(true);
+    expect(keys.outgoingViewingKey.startsWith("erthovk1")).toBe(true);
+
+    const fvk = decodeFullViewingKey(keys.fullViewingKey);
+    expect(fvk.ak).toEqual(keys.ak);
+    expect(fvk.nk).toBe(keys.nk);
+    expect(bytesToHex(fvk.ek)).toBe(bytesToHex(keys.ek));
+    expect(bytesToHex(fvk.ovk)).toBe(bytesToHex(keys.ovk));
+    expect(fvk.ownerPk).toBe(keys.ownerPk);
+    expect(fvk.shieldedAddress).toBe(keys.shieldedAddress);
+    expect(fvk.incomingViewingKey).toBe(keys.incomingViewingKey);
+    expect(fvk.outgoingViewingKey).toBe(keys.outgoingViewingKey);
+
+    const ivk = decodeIncomingViewingKey(keys.incomingViewingKey);
+    expect(ivk.ownerPk).toBe(keys.ownerPk);
+    expect(bytesToHex(ivk.ek)).toBe(bytesToHex(keys.ek));
+    expect(ivk.shieldedAddress).toBe(keys.shieldedAddress);
+
+    const ovk = decodeOutgoingViewingKey(keys.outgoingViewingKey);
+    expect(bytesToHex(ovk.ovk)).toBe(bytesToHex(keys.ovk));
+
+    // Reject infinity or off-curve ak in FVK
+    expect(() => encodeFullViewingKey(GRUMPKIN_INFINITY, keys.nk, keys.ek, keys.ovk)).toThrow();
+    expect(() =>
+      encodeFullViewingKey({ x: keys.ak.x, y: keys.ak.y + 1n }, keys.nk, keys.ek, keys.ovk),
+    ).toThrow();
+
+    // Payment disclosure round-trip (132B)
+    const txHash = new Uint8Array(32).fill(0xab);
+    const esk = new Uint8Array(32).fill(0xcd);
+    const pay = encodePaymentDisclosure({
+      txHash,
+      actionIndex: 2,
+      recipient: keys.shieldedAddress,
+      esk,
+    });
+    expect(pay.startsWith("erthpay1")).toBe(true);
+    const decodedPay = decodePaymentDisclosure(pay);
+    expect(bytesToHex(decodedPay.txHash)).toBe(bytesToHex(txHash));
+    expect(decodedPay.actionIndex).toBe(2);
+    expect(decodedPay.recipientAddress).toBe(keys.shieldedAddress);
+    expect(bytesToHex(decodedPay.esk)).toBe(bytesToHex(esk));
+  });
+
+  it("signs and verifies Grumpkin spend-authorization signatures", () => {
+    const keys = deriveKeysFromMnemonic(ABANDON_MNEMONIC);
+    const alpha = 123456789n;
+    const rk = randomizeAK(keys.ak, alpha);
+    const rsk = randomizeASK(keys.ask, alpha);
+    expect(spendAuthKey(rsk)).toEqual(rk);
+
+    const sighash = poseidon2Hash([42n, 99n]);
+    const sig = signSpendAuth(rsk, sighash, new Uint8Array(32).fill(5));
+    expect(sig.length).toBe(96);
+    expect(verifySpendAuth(rk, sighash, sig)).toBe(true);
+    expect(verifySpendAuth(rk, sighash + 1n, sig)).toBe(false);
+    expect(verifySpendAuth(GRUMPKIN_INFINITY, sighash, sig)).toBe(false);
+    expect(verifySpendAuth(rk, sighash, sig.slice(0, 95))).toBe(false);
+
+    // Reject s >= n
+    const badSig = new Uint8Array(sig);
+    badSig.set(frToBytes(GRUMPKIN_N), 64);
+    expect(verifySpendAuth(rk, sighash, badSig)).toBe(false);
+  });
+
+  it("round-trips v1 notes, 80-byte out_ciphertext (OVK), and erthpay1 payment disclosures", () => {
+    const sender = deriveKeysFromMnemonic(ABANDON_MNEMONIC, 0);
+    const recipient = deriveKeysFromMnemonic(ABANDON_MNEMONIC, 1);
+
     const esk = new Uint8Array(32);
     for (let i = 0; i < 32; i++) esk[i] = i + 1;
     const rho = poseidon2Hash([7n]);
     const rcm = poseidon2Hash([8n]);
     const asset = assetId("uanml");
-    const value = 1_000_000n;
-    const cm = noteCm(asset, value, notePc(keys.ownerPk, rho, rcm));
-    expect(frToHex(cm)).toBe(
-      "05e80ddba92b607efc03967707d42b7cbc814f5767040a9066902fb53b3ff5a3",
-    );
+    const value = 5_000_000n;
+    const cm = noteCm(asset, value, notePc(recipient.ownerPk, rho, rcm));
+    const cv = valueCommit(asset, 0n, asset, value, 777n);
 
-    const ct = encryptV1Note({
-      ekPub: keys.ekPub,
+    const { ciphertext: ct, esk: usedEsk } = encryptV1NoteWithEsk({
+      ekPub: recipient.ekPub,
       assetId: asset,
       value,
       rho,
       rcm,
       cm,
-      memo: "memo",
+      memo: "earth-3 receipt",
       esk,
     });
-    const expectedHex =
-      "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c27a4ccf6eb32e22c660248ac5cfc37d11c" +
-      "e870fdb324e97e1e94176876b187056319e704577b33ba5fa53a834ac83f419c51cbea350859acf194fd7c69dc74074d50" +
-      "3714b4783349656cd5427e678cfec273deb29a786db6ca40b1b95cf5a5356bab620aa7657442f8d130c415aa7c9bfdbc70" +
-      "094c927ecc8448cd159c76fb0d937b4af129915b6eee36c1066dfd4e66ccbd1fa244c0ce319a0cc12095a58d894477a819" +
-      "4318471c9d1365d3eb99e330944de6893064b50614";
-    expect(bytesToHex(ct)).toBe(expectedHex);
+    expect(bytesToHex(usedEsk)).toBe(bytesToHex(esk));
 
-    const opened = decryptV1Note(ct, cm, keys.ek, keys.ownerPk);
-    expect(opened).not.toBeNull();
-    expect(opened!.value).toBe(value);
-    expect(opened!.memoText).toBe("memo");
+    // Recipient incoming decryption via IVK
+    const openedIn = decryptV1Note(ct, cm, recipient.ek, recipient.ownerPk);
+    expect(openedIn).not.toBeNull();
+    expect(openedIn!.value).toBe(value);
+    expect(openedIn!.memoText).toBe("earth-3 receipt");
+
+    // Sender outgoing viewing ciphertext (80 bytes) & OVK recovery
+    const outCt = encryptOutCiphertext({
+      ovk: sender.ovk,
+      recipientEkPub: recipient.ekPub,
+      esk,
+      cm,
+      cv: pointToBytes(cv),
+      epk: ct.subarray(0, 32),
+    });
+    expect(outCt.length).toBe(OUT_CIPHERTEXT_BYTES);
+    expect(dummyOutCiphertext().length).toBe(OUT_CIPHERTEXT_BYTES);
+
+    const decOut = decryptOutCiphertext({
+      ovk: sender.ovk,
+      outCiphertext: outCt,
+      cm,
+      cv: pointToBytes(cv),
+      epk: ct.subarray(0, 32),
+    });
+    expect(decOut).not.toBeNull();
+    expect(bytesToHex(decOut!.recipientEkPub)).toBe(bytesToHex(recipient.ekPub));
+    expect(bytesToHex(decOut!.esk)).toBe(bytesToHex(esk));
+
+    // Wrong OVK cannot open out_ciphertext
+    expect(
+      decryptOutCiphertext({
+        ovk: recipient.ovk,
+        outCiphertext: outCt,
+        cm,
+        cv: pointToBytes(cv),
+        epk: ct.subarray(0, 32),
+      }),
+    ).toBeNull();
+
+    // Decrypt v1 note using recovered (recipientEkPub, esk)
+    const recoveredSent = decryptV1NoteWithEsk(ct, cm, decOut!.recipientEkPub, decOut!.esk);
+    expect(recoveredSent).not.toBeNull();
+    expect(recoveredSent!.value).toBe(value);
+    expect(recoveredSent!.memoText).toBe("earth-3 receipt");
+
+    // Per-tx erthpay1... payment disclosure verification
+    const payStr = encodePaymentDisclosure({
+      txHash: new Uint8Array(32).fill(0x22),
+      actionIndex: 0,
+      recipient: recipient.shieldedAddress,
+      esk,
+    });
+    const decodedPay = decodePaymentDisclosure(payStr);
+    const verified = verifyPaymentDisclosure(decodedPay, ct, cm);
+    expect(verified).not.toBeNull();
+    expect(verified!.value).toBe(value);
+    expect(verified!.memoText).toBe("earth-3 receipt");
+
+    // Wrong recipient, wrong commitment, or low-order epk/ekPub must fail
+    const badRecipientPay = decodePaymentDisclosure(
+      encodePaymentDisclosure({
+        txHash: new Uint8Array(32).fill(0x22),
+        actionIndex: 0,
+        recipient: sender.shieldedAddress,
+        esk,
+      }),
+    );
+    expect(verifyPaymentDisclosure(badRecipientPay, ct, cm)).toBeNull();
+    expect(verifyPaymentDisclosure(decodedPay, ct, cm + 1n)).toBeNull();
+
+    const lowOrderCt = new Uint8Array(ct);
+    lowOrderCt.fill(0, 0, 32); // all-zero low-order epk
+    expect(verifyPaymentDisclosure(decodedPay, lowOrderCt, cm)).toBeNull();
+
+    const lowOrderRecipient = {
+      recipient: { ownerPk: recipient.ownerPk, ekPub: new Uint8Array(32) },
+      esk,
+    };
+    expect(verifyPaymentDisclosure(lowOrderRecipient, ct, cm)).toBeNull();
+
+    // Reject out-of-range note values & degenerate zero binding key
+    expect(() =>
+      encryptV1NoteWithEsk({
+        ekPub: recipient.ekPub,
+        assetId: asset,
+        value: 1n << 63n,
+        rho,
+        rcm,
+        cm,
+      }),
+    ).toThrow();
+    expect(() => signBinding(0n, 42n, new Uint8Array(32).fill(1))).toThrow();
   });
 
-  it("matches v2 blind note encryption & decryption golden (§5)", () => {
+  it("matches v2 blind note golden, stake v2 note round-trip, and registration memo golden", () => {
     const ek = new Uint8Array(32);
     const esk = new Uint8Array(32);
     for (let i = 0; i < 32; i++) {
@@ -131,42 +345,40 @@ describe("Earth Network Cryptography Golden Vectors", () => {
       "1bdd62af8be221017ee455ab79e7b2ea0e756a86c39910";
     expect(bytesToHex(ct)).toBe(expectedHex);
 
-    const ownerPk = poseidon2Hash([frFromHexStrict("0000000000000000000000000000000000000000000000000000000000000007")]);
+    const ownerPk = poseidon2Hash([
+      frFromHexStrict("0000000000000000000000000000000000000000000000000000000000000007"),
+    ]);
     const cm = noteCm(assetId("uerth"), 500_000n, notePc(ownerPk, 11n, 13n));
     const opened = decryptV2BlindNote(ct, cm, "uerth", 500_000n, ek, ownerPk);
     expect(opened).not.toBeNull();
     expect(opened!.memoText).toBe("golden memo");
-  });
 
-  it("round-trips stake v2 note encryption and registration memo record golden (§5, §6)", () => {
     const keys = deriveKeysFromMnemonic(ABANDON_MNEMONIC);
     const asset = assetId("derth/earthvaloper1test");
     const spc = stakeSpc(keys.ownerPk, 11n, 13n);
     const label = stakeLabel(0x4d4bn, 1000n, 200n);
-    const cm = stakeCm(asset, 1_800_000n, spc, label);
-    const ct = encryptStakeNoteV2({
+    const sCm = stakeCm(asset, 1_800_000n, spc, label);
+    const sCt = encryptStakeNoteV2({
       ekPub: keys.ekPub,
       assetId: asset,
       amount: 1_800_000n,
       rho: 11n,
       rcm: 13n,
-      cm,
+      cm: sCm,
       moveKey: 0x4d4bn,
       moveTime: 1000n,
       exposed: 200n,
     });
-    const opened = decryptStakeNoteV2(ct, cm, keys.ek, keys.ownerPk);
-    expect(opened).not.toBeNull();
-    expect(opened!.amount).toBe(1_800_000n);
-    expect(opened!.exposed).toBe(200n);
+    const openedStake = decryptStakeNoteV2(sCt, sCm, keys.ek, keys.ownerPk);
+    expect(openedStake).not.toBeNull();
+    expect(openedStake!.amount).toBe(1_800_000n);
+    expect(openedStake!.exposed).toBe(200n);
 
-    // Registration record golden (§6)
     const regMemo = hexToBytes(
       "4552024652000000006ab13b8000000000000000000000000000000000000000000000000000000000000000" +
         "4d1d3756b83dfd918fa510770bc257079b000000",
     );
-    const parsed = parseMemoRecord(regMemo, keys.nk);
-    expect(parsed).toEqual({
+    expect(parseMemoRecord(regMemo, keys.nk)).toEqual({
       type: "registration",
       generation: 0,
       country: "FR",
@@ -175,19 +387,132 @@ describe("Earth Network Cryptography Golden Vectors", () => {
     });
   });
 
-  it("verifies Grumpkin value commitment & binding signature + Merkle tree", () => {
+  it("verifies earth-3 Bundle.Digest (9 fields/action), StakeFields (22), MsgStakeVote sighash & protos", () => {
+    const keys = deriveKeysFromMnemonic(ABANDON_MNEMONIC);
     const erth = assetId("uerth");
     const cv1 = valueCommit(erth, 100n, erth, 60n, 12345n);
     const cv2 = valueCommit(erth, 0n, erth, 30n, 67890n);
-    // Balance = 100 - 60 - 30 = 10 uerth
+    const rk1 = randomizeAK(keys.ak, 111n);
+    const rk2 = randomizeAK(keys.ak, 222n);
+
+    const action1 = {
+      anchor: frToBytes(1n),
+      nullifier: frToBytes(2n),
+      commitment: frToBytes(3n),
+      cv: pointToBytes(cv1),
+      ciphertext: new Uint8Array([1, 2, 3]),
+      proof: new Uint8Array([4, 5]),
+      rk: pointToBytes(rk1),
+      spendAuthSig: new Uint8Array(96).fill(7),
+      outCiphertext: new Uint8Array(80).fill(9),
+    };
+    const action2 = {
+      ...action1,
+      nullifier: frToBytes(4n),
+      commitment: frToBytes(5n),
+      cv: pointToBytes(cv2),
+      rk: pointToBytes(rk2),
+    };
+    const bundle = {
+      actions: [action1, action2],
+      balances: [{ denom: "uerth", amount: 10n }],
+      bindingSig: new Uint8Array(96),
+    };
+    const digestA = computeProtoBundleDigest(bundle);
+    // Changing rk or outCiphertext MUST change Bundle.Digest
+    const digestChangedOut = computeProtoBundleDigest({
+      ...bundle,
+      actions: [{ ...action1, outCiphertext: new Uint8Array(80).fill(8) }, action2],
+    });
+    const digestChangedRk = computeProtoBundleDigest({
+      ...bundle,
+      actions: [{ ...action1, rk: pointToBytes(rk2) }, action2],
+    });
+    expect(digestA).not.toBe(digestChangedOut);
+    expect(digestA).not.toBe(digestChangedRk);
+    expect(encodeAction(action1).length).toBeGreaterThan(200);
+
+    // StakeFields: 22 fields with rk_x, rk_y appended
+    const stakeProof = {
+      proof: new Uint8Array(4),
+      anchor: frToBytes(10n),
+      nullifiers: [frToBytes(11n), frToBytes(12n)],
+      commitment: frToBytes(13n),
+      ciphertext: new Uint8Array(8),
+      creditNullifier: frToBytes(0n),
+      creditCommitment: frToBytes(0n),
+      creditCiphertext: new Uint8Array(0),
+      clearBefore: 100n,
+      debtRoot: frToBytes(14n),
+      groundworksTags: [frToBytes(15n), frToBytes(16n)],
+      creditGroundworksTag: frToBytes(0n),
+      voteTag: frToBytes(17n),
+      voteWeight: 500n,
+      creditVoteTag: frToBytes(0n),
+      creditVoteWeight: 0n,
+      pendingKey: frToBytes(0n),
+      pendingTime: 0n,
+      pendingExposed: 0n,
+      rk: pointToBytes(rk1),
+      spendAuthSig: new Uint8Array(96).fill(3),
+    };
+    const sf = computeStakeFields(stakeProof);
+    expect(sf.length).toBe(22);
+    expect(sf[20]).toBe(rk1.x);
+    expect(sf[21]).toBe(rk1.y);
+    expect(encodeStakeProof(stakeProof).length).toBeGreaterThan(150);
+
+    // MsgStakeVote sighash fields: rk_x, rk_y after debt_root and before vintage
+    const voteFieldsNoVintage = computeStakeVoteSighashFields({
+      proposalId: 7n,
+      validator: "earthvaloper1test",
+      options: [{ option: 1, weight: "1.000000000000000000" }],
+      weight: 1_000_000n,
+      voteNullifiers: [frToBytes(21n), frToBytes(22n)],
+      debtRoot: frToBytes(23n),
+      rk: pointToBytes(rk1),
+    });
+    expect(voteFieldsNoVintage.length).toBe(9);
+    expect(voteFieldsNoVintage[6]).toBe(23n);
+    expect(voteFieldsNoVintage[7]).toBe(rk1.x);
+    expect(voteFieldsNoVintage[8]).toBe(rk1.y);
+
+    const voteFieldsWithVintage = computeStakeVoteSighashFields({
+      proposalId: 7n,
+      validator: "earthvaloper1test",
+      options: [{ option: 1, weight: "1.000000000000000000" }],
+      weight: 1_000_000n,
+      voteNullifiers: [frToBytes(21n), frToBytes(22n)],
+      debtRoot: frToBytes(23n),
+      rk: pointToBytes(rk1),
+      vintage: 202612,
+    });
+    expect(voteFieldsWithVintage.length).toBe(10);
+    expect(voteFieldsWithVintage[9]).toBe(202612n);
+
+    expect(
+      encodeMsgStakeVote({
+        bundle,
+        proposalId: 7n,
+        validator: "earthvaloper1test",
+        options: [{ option: 1, weight: "1.000000000000000000" }],
+        weight: 1_000_000n,
+        proof: new Uint8Array(8),
+        voteNullifiers: [frToBytes(21n), frToBytes(22n)],
+        debtRoot: frToBytes(23n),
+        vintage: 202612,
+        rk: pointToBytes(rk1),
+        spendAuthSig: new Uint8Array(96).fill(4),
+      }).length,
+    ).toBeGreaterThan(200);
+
+    // Binding signature & Merkle tree check
     const bsk = bindingKey([12345n, 67890n]);
     const bvk = pointMul(grumpkinR(), bsk);
     const sighash = poseidon2Hash([999n]);
     const sig = signBinding(bsk, sighash, new Uint8Array(32).fill(7));
     expect(sig.length).toBe(96);
     expect(verifyBinding(bvk, sighash, sig)).toBe(true);
-    expect(cv1.x).not.toBe(0n);
-    expect(cv2.x).not.toBe(0n);
 
     const tree = new PoseidonMerkleTree();
     tree.appendLeaves([11n, 22n, 33n]);

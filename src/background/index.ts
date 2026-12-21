@@ -34,6 +34,7 @@ import {
   setCaretakerAllocation,
   shieldPublicTokens,
   swapShielded,
+  verifyPaymentDisclosureOnChain,
   voteHumanChamberProposal,
 } from "../chain/tx";
 import { hexToBytes } from "../crypto/fr";
@@ -41,8 +42,42 @@ import type { CircuitKind } from "../prover/localProver";
 import { VaultManager, WalletMeta } from "../wallet/vault";
 
 const STORAGE_NETWORK_KEY = "earth_network_v1";
-const STORAGE_ORIGINS_KEY = "earth_approved_origins_v1";
-const SYNC_KEY_PREFIX = "earth_sync_v1_";
+const STORAGE_ORIGIN_SCOPES_KEY = "earth_origin_scopes_v1";
+const SYNC_KEY_PREFIX = "earth_sync_v3_";
+
+const ALLOWED_DAPP_WRITE_METHODS = new Set([
+  "send",
+  "shield",
+  "swap",
+  "addLiquidity",
+  "removeLiquidity",
+  "claimAnml",
+  "setCaretaker",
+  "voteProposal",
+  "bindHandle",
+  "executeContract",
+]);
+
+/** Maps live tab IDs to their browser-authenticated origin (populated via DAPP_REQUEST sender). */
+const tabOrigins = new Map<number, string>();
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabOrigins.delete(tabId);
+});
+
+export type ConnectScope = "identity" | "ivk" | "fvk";
+
+const SCOPE_RANK: Record<ConnectScope, number> = {
+  identity: 1,
+  ivk: 2,
+  fvk: 3,
+};
+
+function parseConnectScope(raw: unknown): ConnectScope {
+  if (raw === "fvk" || raw === "ivk" || raw === "identity") return raw;
+  if (raw === undefined || raw === null || raw === "") return "identity";
+  throw new Error(`Invalid connect scope "${String(raw)}" (expected "identity", "ivk", or "fvk")`);
+}
 
 const vault = new VaultManager();
 
@@ -78,21 +113,32 @@ async function setNetwork(settings: NetworkSettings): Promise<void> {
   await chrome.storage.local.set({ [STORAGE_NETWORK_KEY]: settings });
 }
 
-async function getApprovedOrigins(): Promise<string[]> {
-  const res = await chrome.storage.local.get(STORAGE_ORIGINS_KEY);
-  return (res[STORAGE_ORIGINS_KEY] as string[] | undefined) ?? [];
+async function getOriginScopes(): Promise<Record<string, ConnectScope>> {
+  const res = await chrome.storage.local.get(STORAGE_ORIGIN_SCOPES_KEY);
+  return (res[STORAGE_ORIGIN_SCOPES_KEY] as Record<string, ConnectScope> | undefined) ?? {};
 }
 
-async function approveOrigin(origin: string): Promise<void> {
-  const list = await getApprovedOrigins();
-  if (!list.includes(origin)) {
-    await chrome.storage.local.set({ [STORAGE_ORIGINS_KEY]: [...list, origin] });
-  }
+async function getApprovedOrigins(): Promise<string[]> {
+  return Object.keys(await getOriginScopes());
+}
+
+async function approveOrigin(origin: string, scope: ConnectScope = "identity"): Promise<void> {
+  const scopes = await getOriginScopes();
+  const prev = scopes[origin];
+  const next: ConnectScope =
+    prev && SCOPE_RANK[prev] > SCOPE_RANK[scope] ? prev : scope;
+  scopes[origin] = next;
+  await chrome.storage.local.set({
+    [STORAGE_ORIGIN_SCOPES_KEY]: scopes,
+  });
 }
 
 async function revokeOrigin(origin: string): Promise<void> {
-  const list = await getApprovedOrigins();
-  await chrome.storage.local.set({ [STORAGE_ORIGINS_KEY]: list.filter((o) => o !== origin) });
+  const scopes = await getOriginScopes();
+  delete scopes[origin];
+  await chrome.storage.local.set({
+    [STORAGE_ORIGIN_SCOPES_KEY]: scopes,
+  });
 }
 
 async function loadSyncState(walletId: string): Promise<SyncedWalletState> {
@@ -140,22 +186,40 @@ const offscreenProve: ProveFn = async (
   return hexToBytes(res.proofHex);
 };
 
-async function broadcastProviderEvent(event: string, payload: unknown): Promise<void> {
-  const tabs = await chrome.tabs.query({});
-  for (const tab of tabs) {
-    if (tab.id != null) {
-      chrome.tabs.sendMessage(tab.id, { type: "EARTH_PROVIDER_EVENT", event, payload }).catch(() => {});
+async function broadcastApprovedTabs(
+  event: string,
+  payloadForScope: (scope: ConnectScope) => Promise<unknown>,
+): Promise<void> {
+  const scopes = await getOriginScopes();
+  const cache = new Map<ConnectScope, unknown>();
+  for (const [tabId, origin] of tabOrigins.entries()) {
+    const granted = scopes[origin];
+    if (!granted) continue;
+    let payload: unknown;
+    if (cache.has(granted)) {
+      payload = cache.get(granted);
+    } else {
+      payload = await payloadForScope(granted);
+      cache.set(granted, payload);
     }
+    chrome.tabs.sendMessage(tabId, { type: "EARTH_PROVIDER_EVENT", event, payload }).catch(() => {
+      tabOrigins.delete(tabId);
+    });
   }
 }
 
-async function buildAccountSnapshot(meta: WalletMeta) {
+async function buildAccountSnapshot(
+  meta: WalletMeta,
+  scope?: ConnectScope,
+  includePrivatePopupFields = false,
+) {
   const state = await loadSyncState(meta.id);
   const network = await getNetwork();
-  return {
+  const base = {
     chainId: EARTH_CHAIN_ID,
     id: meta.id,
     name: meta.name,
+    account: meta.account ?? 0,
     address: meta.address,
     shieldedAddress: meta.shieldedAddress,
     handle: state.handle,
@@ -165,9 +229,27 @@ async function buildAccountSnapshot(meta: WalletMeta) {
     noteCount: state.notes.filter((n) => !n.spent && BigInt(n.value) > 0n).length,
     verifiedHeight: state.verifiedHeight,
     lastSyncedAt: state.lastSyncedAt,
-    activity: state.activity,
     network,
+    ...(includePrivatePopupFields ? { activity: state.activity } : {}),
+    ...(scope ? { scope } : {}),
   };
+
+  if (scope === "ivk" || scope === "fvk") {
+    const { keys } = await vault.getActiveKeys();
+    if (scope === "ivk") {
+      return {
+        ...base,
+        incomingViewingKey: keys.incomingViewingKey,
+      };
+    }
+    return {
+      ...base,
+      fullViewingKey: keys.fullViewingKey,
+      incomingViewingKey: keys.incomingViewingKey,
+      outgoingViewingKey: keys.outgoingViewingKey,
+    };
+  }
+  return base;
 }
 
 async function runSync(): Promise<SyncedWalletState> {
@@ -190,12 +272,12 @@ async function runSync(): Promise<SyncedWalletState> {
       },
     });
     await saveSyncState(meta.id, updated);
-    const snap = await buildAccountSnapshot(meta);
-    void broadcastProviderEvent("balancesChanged", {
+    const snap = await buildAccountSnapshot(meta, undefined, false);
+    void broadcastApprovedTabs("balancesChanged", async () => ({
       publicBalances: snap.publicBalances,
       shieldedBalances: snap.shieldedBalances,
       handle: snap.handle,
-    });
+    }));
     return updated;
   } finally {
     syncingNow = false;
@@ -247,6 +329,7 @@ async function executeWalletAction(
             : `Private send to ${recipient.slice(0, 12)}…`,
           amountText: `-${formatMicro(amount)} ${denomSymbol(denom)}`,
           txHash: res.txHash,
+          paymentDisclosure: res.paymentDisclosure,
         };
       } else {
         res = await sendPublicTokens({
@@ -514,15 +597,29 @@ function summarizeDappRequest(
   params: Record<string, unknown>,
 ): { title: string; rows: Array<{ label: string; value: string }>; isPrivate: boolean } {
   switch (method) {
-    case "connect":
+    case "connect": {
+      const scope = parseConnectScope(params.scope);
+      const permText =
+        scope === "fvk"
+          ? "Full Viewing Key (erthfvk1… — incoming, outgoing & spent notes; no spend authority)"
+          : scope === "ivk"
+            ? "Incoming Viewing Key (erthivk1… — incoming notes only; no spend or nullifier access)"
+            : "View addresses, balances & request signed transactions";
       return {
-        title: "Connect Earth Wallet",
+        title:
+          scope === "fvk"
+            ? "Share Full Viewing Key"
+            : scope === "ivk"
+              ? "Share Incoming Viewing Key"
+              : "Connect Earth Wallet",
         rows: [
-          { label: "Permissions", value: "View addresses, balances & request txs" },
+          { label: "Scope", value: scope.toUpperCase() },
+          { label: "Permissions", value: permText },
           { label: "Chain", value: EARTH_CHAIN_ID },
         ],
         isPrivate: true,
       };
+    }
     case "send": {
       const recipient = String(params.recipient ?? "");
       const denom = String(params.denom ?? UERTH);
@@ -690,13 +787,14 @@ async function handleDappRequest(msg: {
 }): Promise<unknown> {
   const { origin, title, method } = msg;
   const params = msg.params ?? {};
-  const approved = await getApprovedOrigins();
-  const isApproved = approved.includes(origin);
+  const scopes = await getOriginScopes();
+  const grantedScope = scopes[origin];
+  const isApproved = Boolean(grantedScope);
 
   if (method === "getAccount") {
     if (!isApproved || !vault.isUnlocked()) return null;
     const { meta } = await vault.getActiveKeys();
-    return buildAccountSnapshot(meta);
+    return buildAccountSnapshot(meta, grantedScope);
   }
 
   if (method === "disconnect") {
@@ -704,16 +802,51 @@ async function handleDappRequest(msg: {
     return { disconnected: true };
   }
 
+  if (method === "verifyPaymentDisclosure") {
+    const disclosure = String(params.disclosure ?? "").trim();
+    if (!disclosure) throw new Error("Missing payment disclosure (erthpay1...)");
+    const network = await getNetwork();
+    return verifyPaymentDisclosureOnChain(disclosure, network);
+  }
+
   if (method === "connect") {
-    if (isApproved && vault.isUnlocked()) {
+    const requestedScope = parseConnectScope(params.scope);
+    if (
+      isApproved &&
+      grantedScope &&
+      SCOPE_RANK[grantedScope] >= SCOPE_RANK[requestedScope] &&
+      vault.isUnlocked()
+    ) {
       const { meta } = await vault.getActiveKeys();
-      return buildAccountSnapshot(meta);
+      return buildAccountSnapshot(meta, grantedScope);
     }
-    return enqueueApproval(origin, title, "connect", params);
+    return enqueueApproval(origin, title, "connect", { ...params, scope: requestedScope });
   }
 
   if (!isApproved) {
     throw new Error("Site not connected. Call window.earth.connect() first.");
+  }
+
+  if (method === "getViewingKeys") {
+    if (!vault.isUnlocked()) throw new Error("Earth Wallet is locked");
+    const { keys } = await vault.getActiveKeys();
+    if (grantedScope === "fvk") {
+      return {
+        scope: "fvk",
+        fullViewingKey: keys.fullViewingKey,
+        incomingViewingKey: keys.incomingViewingKey,
+        outgoingViewingKey: keys.outgoingViewingKey,
+      };
+    }
+    if (grantedScope === "ivk") {
+      return {
+        scope: "ivk",
+        incomingViewingKey: keys.incomingViewingKey,
+      };
+    }
+    throw new Error(
+      'Viewing keys not granted for this site. Reconnect with window.earth.connect({ scope: "ivk" | "fvk" }).',
+    );
   }
 
   if (method === "getBalances") {
@@ -728,14 +861,18 @@ async function handleDappRequest(msg: {
     } catch {
       // use cached balances
     }
-    return buildAccountSnapshot(meta);
+    return buildAccountSnapshot(meta, grantedScope);
   }
 
   if (method === "sync") {
     if (!vault.isUnlocked()) throw new Error("Earth Wallet is locked");
     await runSync();
     const { meta } = await vault.getActiveKeys();
-    return buildAccountSnapshot(meta);
+    return buildAccountSnapshot(meta, grantedScope);
+  }
+
+  if (!ALLOWED_DAPP_WRITE_METHODS.has(method)) {
+    throw new Error(`Unsupported Earth Wallet method: ${method}`);
   }
 
   // Every write action requires explicit user confirmation in the popup
@@ -755,10 +892,11 @@ async function handlePopupRequest(msg: {
       const { wallets, activeId } = await vault.getMetadata();
       const network = await getNetwork();
       const origins = await getApprovedOrigins();
+      const originScopes = await getOriginScopes();
       let account = null;
       if (unlocked && activeId) {
         const active = wallets.find((w) => w.id === activeId) ?? wallets[0];
-        if (active) account = await buildAccountSnapshot(active);
+        if (active) account = await buildAccountSnapshot(active, undefined, true);
       }
       return {
         hasVault,
@@ -768,6 +906,7 @@ async function handlePopupRequest(msg: {
         account,
         network,
         approvedOrigins: origins,
+        originScopes,
         syncing: syncingNow,
         syncMessage: syncStatusMessage,
         pendingApproval: approvalQueue[0]?.request ?? null,
@@ -797,21 +936,21 @@ async function handlePopupRequest(msg: {
 
     case "UNLOCK": {
       const meta = await vault.unlock(String(payload.password ?? ""));
-      const snap = await buildAccountSnapshot(meta);
-      void broadcastProviderEvent("accountsChanged", snap);
+      const snap = await buildAccountSnapshot(meta, undefined, true);
+      void broadcastApprovedTabs("accountsChanged", (sc) => buildAccountSnapshot(meta, sc, false));
       return snap;
     }
 
     case "LOCK": {
       vault.lock();
-      void broadcastProviderEvent("accountsChanged", null);
+      void broadcastApprovedTabs("accountsChanged", async () => null);
       return { locked: true };
     }
 
     case "SWITCH_WALLET": {
       const meta = await vault.switchActive(String(payload.id));
-      const snap = await buildAccountSnapshot(meta);
-      void broadcastProviderEvent("accountsChanged", snap);
+      const snap = await buildAccountSnapshot(meta, undefined, true);
+      void broadcastApprovedTabs("accountsChanged", (sc) => buildAccountSnapshot(meta, sc, false));
       return snap;
     }
 
@@ -820,10 +959,26 @@ async function handlePopupRequest(msg: {
       return { mnemonic };
     }
 
+    case "GET_VIEWING_KEYS": {
+      const { keys } = await vault.getActiveKeys();
+      return {
+        fullViewingKey: keys.fullViewingKey,
+        incomingViewingKey: keys.incomingViewingKey,
+        outgoingViewingKey: keys.outgoingViewingKey,
+      };
+    }
+
+    case "VERIFY_PAYMENT_DISCLOSURE": {
+      const disclosure = String(payload.disclosure ?? "").trim();
+      if (!disclosure) throw new Error("Paste an erthpay1… payment disclosure");
+      const network = await getNetwork();
+      return verifyPaymentDisclosureOnChain(disclosure, network);
+    }
+
     case "SYNC": {
       await runSync();
       const { meta } = await vault.getActiveKeys();
-      return buildAccountSnapshot(meta);
+      return buildAccountSnapshot(meta, undefined, true);
     }
 
     case "EXECUTE_ACTION": {
@@ -858,9 +1013,10 @@ async function handlePopupRequest(msg: {
       try {
         let result: unknown;
         if (item.request.method === "connect") {
-          await approveOrigin(item.request.origin);
+          const scope = parseConnectScope(item.request.params.scope);
+          await approveOrigin(item.request.origin, scope);
           const { meta } = await vault.getActiveKeys();
-          result = await buildAccountSnapshot(meta);
+          result = await buildAccountSnapshot(meta, scope);
         } else {
           result = await executeWalletAction(item.request.method, item.request.params);
         }
@@ -878,9 +1034,33 @@ async function handlePopupRequest(msg: {
   }
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+function resolveSenderOrigin(sender: chrome.runtime.MessageSender): string | null {
+  if (sender.origin && sender.origin !== "null") return sender.origin;
+  if (sender.url) {
+    try {
+      const parsed = new URL(sender.url);
+      if (parsed.origin && parsed.origin !== "null") return parsed.origin;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "DAPP_REQUEST") {
-    handleDappRequest(message)
+    const senderOrigin = resolveSenderOrigin(sender);
+    if (!senderOrigin || sender.tab?.id == null) {
+      sendResponse({ ok: false, error: "Invalid dApp request origin" });
+      return false;
+    }
+    tabOrigins.set(sender.tab.id, senderOrigin);
+    handleDappRequest({
+      origin: senderOrigin,
+      title: typeof message.title === "string" ? message.title : senderOrigin,
+      method: String(message.method ?? ""),
+      params: (message.params as Record<string, unknown> | undefined) ?? {},
+    })
       .then((result) => sendResponse({ ok: true, result }))
       .catch((err) =>
         sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }),
@@ -889,6 +1069,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message?.type === "POPUP_REQUEST") {
+    const popupPrefix = chrome.runtime.getURL("popup.html");
+    if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(popupPrefix)) {
+      sendResponse({ ok: false, error: "Unauthorized popup request" });
+      return false;
+    }
     handlePopupRequest(message)
       .then((result) => sendResponse({ ok: true, result }))
       .catch((err) =>
