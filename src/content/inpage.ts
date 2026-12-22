@@ -127,6 +127,21 @@ interface PendingCall {
       wasmGasLimit?: number;
     }) => request("executeContract", params),
 
+    executeContractPrivate: (params: {
+      contract: string;
+      title?: string;
+      msg: Record<string, unknown> | string;
+      denom?: string;
+      amount?: string | number;
+      wasmGasLimit?: number;
+      membershipProofs?: Array<{
+        appScopeB64: string;
+        signalB64: string;
+        maxActivation?: number | string;
+        maxPredecessor?: number | string;
+      }>;
+    }) => request("executeContractPrivate", params),
+
     on(event: string, listener: Listener) {
       let set = listeners.get(event);
       if (!set) {

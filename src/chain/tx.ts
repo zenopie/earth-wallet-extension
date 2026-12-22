@@ -70,6 +70,8 @@ import {
 import { PoseidonMerkleTree } from "../crypto/merkle";
 import {
   TAG_BUNDLE,
+  appScopeField,
+  appSignalField,
   assetId,
   bytesField,
   dummyOutCiphertext,
@@ -1016,6 +1018,15 @@ export async function swapShielded(params: {
   });
 }
 
+export interface AppMembershipProofRequest {
+  appScopeB64: string;
+  signalB64: string;
+  maxActivation?: number | string | bigint;
+  maxPredecessor?: number | string | bigint;
+}
+
+const NO_BOUND = (1n << 63n) - 1n;
+
 export async function executeContractPrivate(params: {
   keys: EarthWalletKeys;
   state: SyncedWalletState;
@@ -1026,11 +1037,44 @@ export async function executeContractPrivate(params: {
   depositDenom?: string;
   depositAmount?: bigint;
   wasmGasLimit?: bigint;
+  membershipProofs?: AppMembershipProofRequest[];
 }): Promise<BroadcastResult> {
+  let resolvedMsgJson = params.msgJson;
+  if (params.membershipProofs && params.membershipProofs.length > 0) {
+    if (params.membershipProofs.length > 16) {
+      throw new Error("Too many membership proof requests");
+    }
+    for (let i = 0; i < params.membershipProofs.length; i++) {
+      const req = params.membershipProofs[i];
+      const appScopeBytes = base64.decode(req.appScopeB64);
+      const signalBytes = base64.decode(req.signalB64);
+      const scope = appScopeField(params.contract, appScopeBytes);
+      const signal = appSignalField(EARTH_CHAIN_ID, params.contract, signalBytes);
+      const rawAct = BigInt(req.maxActivation ?? 0);
+      const rawPred = BigInt(req.maxPredecessor ?? 0);
+      const proved = await provePersonhoodMembership({
+        keys: params.keys,
+        state: params.state,
+        prove: params.prove,
+        scope,
+        signal,
+        maxActivation: rawAct === 0n ? NO_BOUND : rawAct,
+        maxPredecessor: rawPred === 0n ? NO_BOUND : rawPred,
+      });
+      resolvedMsgJson = resolvedMsgJson
+        .replaceAll(`{{PROOF_${i}_ROOT}}`, base64.encode(frToBytes(proved.root)))
+        .replaceAll(`{{PROOF_${i}_NULLIFIER}}`, base64.encode(frToBytes(proved.nullifier)))
+        .replaceAll(`{{PROOF_${i}_PROOF}}`, base64.encode(proved.proof));
+    }
+    if (new TextEncoder().encode(resolvedMsgJson).length > 64 * 1024) {
+      throw new Error("Resolved private contract payload exceeds 64 KB");
+    }
+    JSON.parse(resolvedMsgJson);
+  }
   const latest = await fetchLatestBlock(params.network.lcdUrl);
   const timeoutHeight = BigInt(latest.height + 50);
   const fee = PRIVATE_FEE_UERTH;
-  const wasmGasLimit = params.wasmGasLimit ?? 500_000n;
+  const wasmGasLimit = params.wasmGasLimit ?? 1_500_000n;
   const gasLimit = PRIVATE_ACTION_GAS + wasmGasLimit;
 
   const releases: Record<string, bigint> = { [UERTH]: fee };
@@ -1054,6 +1098,7 @@ export async function executeContractPrivate(params: {
     refundCt = encryptV2BlindNote({ ekPub: params.keys.ekPub, rho, rcm });
   }
 
+  const refundPcBytes = hasDeposit ? frToBytes(refundPc) : new Uint8Array(0);
   const typeUrl = "/earth.shielded.v1.MsgExecuteContractPrivate";
   const sighash = computeTxSighash({
     typeUrl,
@@ -1063,12 +1108,11 @@ export async function executeContractPrivate(params: {
     gasLimit,
     msgFields: [
       bytesField(decodeTransparentAddress(params.contract)),
-      utf8Field(params.msgJson),
-      utf8Field(params.depositDenom ?? ""),
-      params.depositAmount ?? 0n,
-      refundPc,
-      bytesField(refundCt),
+      utf8Field(resolvedMsgJson),
       wasmGasLimit,
+      fee,
+      bytesField(refundPcBytes),
+      bytesField(refundCt),
     ],
   });
 
@@ -1076,12 +1120,11 @@ export async function executeContractPrivate(params: {
   const msgBytes = encodeMsgExecuteContractPrivate({
     bundle,
     contract: params.contract,
-    msgJson: params.msgJson,
-    depositDenom: params.depositDenom,
-    depositAmount: params.depositAmount,
-    refundPc: hasDeposit ? frToBytes(refundPc) : undefined,
-    refundCiphertext: hasDeposit ? refundCt : undefined,
+    msgJson: resolvedMsgJson,
     wasmGasLimit,
+    fee,
+    refundPc: hasDeposit ? refundPcBytes : undefined,
+    refundCiphertext: hasDeposit ? refundCt : undefined,
   });
 
   return broadcastUnsignedPrivateTx({
@@ -1136,8 +1179,8 @@ async function provePersonhoodMembership(params: {
     signal: fieldHex(params.signal),
     excluded_dsc: fieldHex(params.excludedDsc ?? 0n),
     excluded_country: fieldHex(params.excludedCountry ?? 0n),
-    max_activation: Number(params.maxActivation ?? 0n),
-    max_predecessor: Number(params.maxPredecessor ?? 0n),
+    max_activation: `0x${(params.maxActivation ?? NO_BOUND).toString(16)}`,
+    max_predecessor: `0x${(params.maxPredecessor ?? NO_BOUND).toString(16)}`,
   });
   return { proof, root, nullifier: nf };
 }

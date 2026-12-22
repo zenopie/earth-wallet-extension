@@ -523,20 +523,18 @@ export function encodeMsgExecuteContractPrivate(params: {
   bundle: ProtoBundle;
   contract: string;
   msgJson: string;
-  depositDenom?: string;
-  depositAmount?: bigint;
+  wasmGasLimit: bigint;
+  fee: bigint;
   refundPc?: Uint8Array;
   refundCiphertext?: Uint8Array;
-  wasmGasLimit: bigint;
 }): Uint8Array {
   return concatBytes(
     pbMsg(1, encodeBundle(params.bundle)),
     pbString(2, params.contract),
     pbBytes(3, utf8.encode(params.msgJson)),
-    pbString(4, params.depositDenom),
-    pbVarint(5, params.depositAmount ?? 0n),
+    pbVarint(4, params.wasmGasLimit),
+    pbVarint(5, params.fee),
     pbBytes(6, params.refundPc),
     pbBytes(7, params.refundCiphertext),
-    pbVarint(8, params.wasmGasLimit),
   );
 }

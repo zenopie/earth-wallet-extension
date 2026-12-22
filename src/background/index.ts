@@ -56,6 +56,7 @@ const ALLOWED_DAPP_WRITE_METHODS = new Set([
   "voteProposal",
   "bindHandle",
   "executeContract",
+  "executeContractPrivate",
 ]);
 
 /** Maps live tab IDs to their browser-authenticated origin (populated via DAPP_REQUEST sender). */
@@ -521,6 +522,43 @@ async function executeWalletAction(
       break;
     }
 
+    case "executeContractPrivate": {
+      const contract = String(params.contract);
+      const msgJson =
+        typeof params.msg === "string" ? params.msg : JSON.stringify(params.msg ?? {});
+      const denom = String(params.denom ?? "uanml");
+      const amount = BigInt(String(params.amount ?? "0"));
+      const wasmGasLimit = params.wasmGasLimit ? BigInt(String(params.wasmGasLimit)) : 1_500_000n;
+      const membershipProofs = Array.isArray(params.membershipProofs)
+        ? (params.membershipProofs as Array<{
+            appScopeB64: string;
+            signalB64: string;
+            maxActivation?: number | string;
+            maxPredecessor?: number | string;
+          }>)
+        : undefined;
+      await ensureSynced();
+      res = await executeContractPrivate({
+        keys,
+        state,
+        network,
+        prove: offscreenProve,
+        contract,
+        msgJson,
+        depositDenom: amount > 0n ? denom : undefined,
+        depositAmount: amount > 0n ? amount : undefined,
+        wasmGasLimit,
+        membershipProofs,
+      });
+      activity = {
+        kind: "contract",
+        summary: String(params.title || `Shielded call ${contract.slice(0, 12)}…`),
+        amountText: amount > 0n ? `${formatMicro(amount.toString())} ${denomSymbol(denom)}` : "Shielded",
+        txHash: res.txHash,
+      };
+      break;
+    }
+
     case "executeContract": {
       const contract = String(params.contract);
       const msgJson =
@@ -712,6 +750,26 @@ function summarizeDappRequest(
         rows: [{ label: "Handle", value: params.handle ? `@${params.handle}` : "(release)" }],
         isPrivate: true,
       };
+    case "executeContractPrivate": {
+      const amount = BigInt(String(params.amount ?? "0"));
+      const denom = String(params.denom ?? "uanml");
+      const proofs = Array.isArray(params.membershipProofs) ? params.membershipProofs.length : 0;
+      return {
+        title: String(params.title || "Private Contract Call"),
+        rows: [
+          { label: "Contract", value: `${String(params.contract ?? "").slice(0, 18)}…` },
+          {
+            label: "Shielded Deposit",
+            value: amount > 0n ? `${formatMicro(amount.toString())} ${denomSymbol(denom)}` : "None (gas only)",
+          },
+          ...(proofs > 0
+            ? [{ label: "Identity Proof", value: `${proofs} Anonymous ZK Proof${proofs === 1 ? "" : "s"}` }]
+            : []),
+          { label: "Privacy", value: "Anonymous (Zero-Knowledge)" },
+        ],
+        isPrivate: true,
+      };
+    }
     case "executeContract": {
       const priv = Boolean(params.privateDeposit);
       const dep = params.privateDeposit as { denom: string; amount: string } | undefined;

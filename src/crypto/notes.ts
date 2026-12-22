@@ -82,6 +82,20 @@ export function signalField(typeUrl: string, chainId: string, fields: readonly b
   return poseidon2Hash([TAG_SIGNAL, utf8Field(typeUrl), utf8Field(chainId), ...fields]);
 }
 
+export function appScopeField(contractAddr: string, appScope: Uint8Array): bigint {
+  return scopeField("app", utf8Field(contractAddr), bytesField(appScope));
+}
+
+export function appSignalField(chainId: string, contractAddr: string, payload: Uint8Array): bigint {
+  return poseidon2Hash([
+    TAG_SIGNAL,
+    utf8Field("earth.app"),
+    utf8Field(chainId),
+    utf8Field(contractAddr),
+    bytesField(payload),
+  ]);
+}
+
 export function scopeNullifier(idSecret: bigint, scope: bigint): bigint {
   return poseidon2Hash([TAG_SN, idSecret, scope]);
 }
