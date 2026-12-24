@@ -37,7 +37,10 @@ import {
   verifyPaymentDisclosureOnChain,
   voteHumanChamberProposal,
 } from "../chain/tx";
+import { base64 } from "@scure/base";
 import { hexToBytes } from "../crypto/fr";
+import { isValidTransparentAddress } from "../crypto/keys";
+import { MAX_NOTE_VALUE } from "../crypto/notes";
 import type { CircuitKind } from "../prover/localProver";
 import { VaultManager, WalletMeta } from "../wallet/vault";
 
@@ -66,6 +69,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   tabOrigins.delete(tabId);
 });
 
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url !== undefined || changeInfo.status === "loading") {
+    tabOrigins.delete(tabId);
+  }
+});
+
 export type ConnectScope = "identity" | "ivk" | "fvk";
 
 const SCOPE_RANK: Record<ConnectScope, number> = {
@@ -90,6 +99,7 @@ export interface PendingApproval {
   params: Record<string, unknown>;
   summaryTitle: string;
   summaryRows: Array<{ label: string; value: string }>;
+  payloadPreview?: string;
   isPrivate: boolean;
   createdAt: number;
 }
@@ -203,9 +213,16 @@ async function broadcastApprovedTabs(
       payload = await payloadForScope(granted);
       cache.set(granted, payload);
     }
-    chrome.tabs.sendMessage(tabId, { type: "EARTH_PROVIDER_EVENT", event, payload }).catch(() => {
-      tabOrigins.delete(tabId);
-    });
+    chrome.tabs
+      .sendMessage(tabId, {
+        type: "EARTH_PROVIDER_EVENT",
+        event,
+        expectedOrigin: origin,
+        payload,
+      })
+      .catch(() => {
+        tabOrigins.delete(tabId);
+      });
   }
 }
 
@@ -213,9 +230,13 @@ async function buildAccountSnapshot(
   meta: WalletMeta,
   scope?: ConnectScope,
   includePrivatePopupFields = false,
+  includeViewingKeys = true,
 ) {
   const state = await loadSyncState(meta.id);
   const network = await getNetwork();
+  const shieldedBalances = computeShieldedBalances(state.notes);
+  const shieldedErthUerth = shieldedBalances[UERTH] ?? "0";
+  const shieldedAnmlUanml = shieldedBalances[UANML] ?? "0";
   const base = {
     chainId: EARTH_CHAIN_ID,
     id: meta.id,
@@ -225,8 +246,11 @@ async function buildAccountSnapshot(
     shieldedAddress: meta.shieldedAddress,
     handle: state.handle,
     isRegistered: state.identityRegistered,
+    registered: state.identityRegistered,
     publicBalances: state.publicBalances,
-    shieldedBalances: computeShieldedBalances(state.notes),
+    shieldedBalances,
+    shieldedErthUerth,
+    shieldedAnmlUanml,
     noteCount: state.notes.filter((n) => !n.spent && BigInt(n.value) > 0n).length,
     verifiedHeight: state.verifiedHeight,
     lastSyncedAt: state.lastSyncedAt,
@@ -235,19 +259,23 @@ async function buildAccountSnapshot(
     ...(scope ? { scope } : {}),
   };
 
-  if (scope === "ivk" || scope === "fvk") {
+  if (includeViewingKeys && (scope === "ivk" || scope === "fvk")) {
     const { keys } = await vault.getActiveKeys();
     if (scope === "ivk") {
       return {
         ...base,
         incomingViewingKey: keys.incomingViewingKey,
+        ivk: keys.incomingViewingKey,
       };
     }
     return {
       ...base,
       fullViewingKey: keys.fullViewingKey,
+      fvk: keys.fullViewingKey,
       incomingViewingKey: keys.incomingViewingKey,
+      ivk: keys.incomingViewingKey,
       outgoingViewingKey: keys.outgoingViewingKey,
+      ovk: keys.outgoingViewingKey,
     };
   }
   return base;
@@ -273,10 +301,12 @@ async function runSync(): Promise<SyncedWalletState> {
       },
     });
     await saveSyncState(meta.id, updated);
-    const snap = await buildAccountSnapshot(meta, undefined, false);
+    const snap = await buildAccountSnapshot(meta, undefined, false, false);
     void broadcastApprovedTabs("balancesChanged", async () => ({
       publicBalances: snap.publicBalances,
       shieldedBalances: snap.shieldedBalances,
+      shieldedErthUerth: snap.shieldedErthUerth,
+      shieldedAnmlUanml: snap.shieldedAnmlUanml,
       handle: snap.handle,
     }));
     return updated;
@@ -523,37 +553,27 @@ async function executeWalletAction(
     }
 
     case "executeContractPrivate": {
-      const contract = String(params.contract);
-      const msgJson =
-        typeof params.msg === "string" ? params.msg : JSON.stringify(params.msg ?? {});
-      const denom = String(params.denom ?? "uanml");
-      const amount = BigInt(String(params.amount ?? "0"));
-      const wasmGasLimit = params.wasmGasLimit ? BigInt(String(params.wasmGasLimit)) : 1_500_000n;
-      const membershipProofs = Array.isArray(params.membershipProofs)
-        ? (params.membershipProofs as Array<{
-            appScopeB64: string;
-            signalB64: string;
-            maxActivation?: number | string;
-            maxPredecessor?: number | string;
-          }>)
-        : undefined;
+      const normalized = validateExecuteContractPrivateParams(params);
       await ensureSynced();
       res = await executeContractPrivate({
         keys,
         state,
         network,
         prove: offscreenProve,
-        contract,
-        msgJson,
-        depositDenom: amount > 0n ? denom : undefined,
-        depositAmount: amount > 0n ? amount : undefined,
-        wasmGasLimit,
-        membershipProofs,
+        contract: normalized.contract,
+        msgJson: normalized.msgJson,
+        depositDenom: normalized.amount > 0n ? normalized.denom : undefined,
+        depositAmount: normalized.amount > 0n ? normalized.amount : undefined,
+        wasmGasLimit: normalized.wasmGasLimit,
+        membershipProofs: normalized.membershipProofs,
       });
       activity = {
         kind: "contract",
-        summary: String(params.title || `Shielded call ${contract.slice(0, 12)}…`),
-        amountText: amount > 0n ? `${formatMicro(amount.toString())} ${denomSymbol(denom)}` : "Shielded",
+        summary: `Shielded ${normalized.contractMethod} (${normalized.contract.slice(0, 12)}…)`,
+        amountText:
+          normalized.amount > 0n
+            ? `${formatMicro(normalized.amount.toString())} ${denomSymbol(normalized.denom)}`
+            : "Shielded",
         txHash: res.txHash,
       };
       break;
@@ -630,10 +650,203 @@ async function executeWalletAction(
   return res;
 }
 
+const MAX_PRIVATE_WASM_GAS_LIMIT = 10_000_000n;
+const MAX_CONTRACT_MSG_BYTES = 64 * 1024;
+const VALID_DENOM_RE = /^[a-zA-Z][a-zA-Z0-9/:._-]{2,127}$/;
+
+interface NormalizedExecuteContractPrivateParams {
+  contract: string;
+  msgJson: string;
+  contractMethod: string;
+  payloadPreview: string;
+  denom: string;
+  amount: bigint;
+  wasmGasLimit: bigint;
+  membershipProofs?: Array<{
+    appScopeB64: string;
+    signalB64: string;
+    maxActivation?: bigint;
+    maxPredecessor?: bigint;
+  }>;
+}
+
+function parseNonNegativeBigIntParam(raw: unknown, fieldName: string, defaultValue = 0n): bigint {
+  if (raw === undefined || raw === null || raw === "") return defaultValue;
+  if (typeof raw === "bigint") {
+    if (raw < 0n) throw new Error(`${fieldName} must be non-negative`);
+    return raw;
+  }
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      throw new Error(`${fieldName} must be a non-negative integer`);
+    }
+    return BigInt(raw);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`${fieldName} must be a non-negative integer`);
+    }
+    return BigInt(trimmed);
+  }
+  throw new Error(`Invalid ${fieldName}`);
+}
+
+function parseContractMsg(rawMsg: unknown): {
+  msgJson: string;
+  contractMethod: string;
+  payloadPreview: string;
+} {
+  let parsed: unknown;
+  let msgJson: string;
+  if (typeof rawMsg === "string") {
+    msgJson = rawMsg.trim();
+    if (!msgJson) throw new Error("Missing contract msg");
+    try {
+      parsed = JSON.parse(msgJson);
+    } catch {
+      throw new Error("Contract msg must be valid JSON");
+    }
+  } else if (rawMsg && typeof rawMsg === "object" && !Array.isArray(rawMsg)) {
+    parsed = rawMsg;
+    msgJson = JSON.stringify(rawMsg);
+  } else {
+    throw new Error("Contract msg must be a JSON object");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Contract msg must be a JSON object");
+  }
+  const keys = Object.keys(parsed as Record<string, unknown>);
+  if (keys.length === 0) {
+    throw new Error("Contract msg object cannot be empty");
+  }
+  if (new TextEncoder().encode(msgJson).length > MAX_CONTRACT_MSG_BYTES) {
+    throw new Error("Contract msg exceeds 64 KB limit");
+  }
+  const pretty = JSON.stringify(parsed, null, 2);
+  const payloadPreview = pretty.length > 600 ? `${pretty.slice(0, 600)}…` : pretty;
+  return { msgJson, contractMethod: keys[0], payloadPreview };
+}
+
+function validateExecuteContractPrivateParams(
+  params: Record<string, unknown>,
+): NormalizedExecuteContractPrivateParams {
+  const contract = typeof params.contract === "string" ? params.contract.trim() : "";
+  if (!contract || !isValidTransparentAddress(contract)) {
+    throw new Error("Invalid contract address (expected lowercase earth1… Bech32 address)");
+  }
+  const { msgJson, contractMethod, payloadPreview } = parseContractMsg(params.msg);
+  const amount = parseNonNegativeBigIntParam(params.amount, "amount", 0n);
+  if (amount > MAX_NOTE_VALUE) {
+    throw new Error("Deposit amount exceeds maximum note value");
+  }
+  const denom = typeof params.denom === "string" && params.denom.trim() ? params.denom.trim() : UANML;
+  if (amount > 0n) {
+    if (!VALID_DENOM_RE.test(denom) || denom.startsWith("derth/")) {
+      throw new Error(`Invalid deposit denom "${denom}"`);
+    }
+  }
+  const rawGas = params.wasmGasLimit ?? params.wasm_gas_limit;
+  const wasmGasLimit = parseNonNegativeBigIntParam(rawGas, "wasmGasLimit", 1_500_000n);
+  if (wasmGasLimit < 1n || wasmGasLimit > MAX_PRIVATE_WASM_GAS_LIMIT) {
+    throw new Error(`wasmGasLimit must be between 1 and ${MAX_PRIVATE_WASM_GAS_LIMIT.toString()}`);
+  }
+
+  const rawProofs = params.membershipProofs ?? params.membership_proofs;
+  let membershipProofs: NormalizedExecuteContractPrivateParams["membershipProofs"];
+  if (rawProofs !== undefined && rawProofs !== null) {
+    if (!Array.isArray(rawProofs)) {
+      throw new Error("membershipProofs must be an array");
+    }
+    if (rawProofs.length > 16) {
+      throw new Error("Too many membershipProofs (max 16)");
+    }
+    membershipProofs = rawProofs.map((entry, idx) => {
+      if (!entry || typeof entry !== "object") {
+        throw new Error(`Invalid membershipProofs[${idx}]`);
+      }
+      const item = entry as Record<string, unknown>;
+      const appScopeB64 = String(item.appScopeB64 ?? item.app_scope_b64 ?? "").trim();
+      const signalB64 = String(item.signalB64 ?? item.signal_b64 ?? "").trim();
+      if (!appScopeB64) throw new Error(`membershipProofs[${idx}] missing appScopeB64`);
+      let scopeBytes: Uint8Array;
+      let signalBytes: Uint8Array;
+      try {
+        scopeBytes = base64.decode(appScopeB64);
+        signalBytes = signalB64 ? base64.decode(signalB64) : new Uint8Array(0);
+      } catch {
+        throw new Error(`membershipProofs[${idx}] contains invalid base64`);
+      }
+      if (scopeBytes.length < 1 || scopeBytes.length > 256) {
+        throw new Error(`membershipProofs[${idx}] appScope must be 1..256 bytes`);
+      }
+      if (signalBytes.length > 4096) {
+        throw new Error(`membershipProofs[${idx}] signal exceeds 4096 bytes`);
+      }
+      const maxActivation = parseNonNegativeBigIntParam(
+        item.maxActivation ?? item.max_activation,
+        `membershipProofs[${idx}].maxActivation`,
+        0n,
+      );
+      const maxPredecessor = parseNonNegativeBigIntParam(
+        item.maxPredecessor ?? item.max_predecessor,
+        `membershipProofs[${idx}].maxPredecessor`,
+        0n,
+      );
+      return { appScopeB64, signalB64, maxActivation, maxPredecessor };
+    });
+  }
+
+  return {
+    contract,
+    msgJson,
+    contractMethod,
+    payloadPreview,
+    denom,
+    amount,
+    wasmGasLimit,
+    membershipProofs,
+  };
+}
+
+function validateDappWriteParams(method: string, params: Record<string, unknown>): void {
+  if (method === "executeContractPrivate") {
+    validateExecuteContractPrivateParams(params);
+  } else if (method === "executeContract") {
+    const contract = typeof params.contract === "string" ? params.contract.trim() : "";
+    if (!contract || !isValidTransparentAddress(contract)) {
+      throw new Error("Invalid contract address (expected lowercase earth1… Bech32 address)");
+    }
+    parseContractMsg(params.msg);
+    if (params.privateDeposit) {
+      const dep = params.privateDeposit as { denom?: unknown; amount?: unknown };
+      const amt = parseNonNegativeBigIntParam(dep.amount, "privateDeposit.amount", 0n);
+      if (amt <= 0n || amt > MAX_NOTE_VALUE) {
+        throw new Error("Invalid privateDeposit.amount");
+      }
+      const denom = typeof dep.denom === "string" ? dep.denom.trim() : "";
+      if (!VALID_DENOM_RE.test(denom) || denom.startsWith("derth/")) {
+        throw new Error(`Invalid privateDeposit.denom "${denom}"`);
+      }
+    }
+    if (params.wasmGasLimit !== undefined && params.wasmGasLimit !== null) {
+      const g = parseNonNegativeBigIntParam(params.wasmGasLimit, "wasmGasLimit", 500_000n);
+      if (g < 1n || g > MAX_PRIVATE_WASM_GAS_LIMIT) {
+        throw new Error(`wasmGasLimit must be between 1 and ${MAX_PRIVATE_WASM_GAS_LIMIT.toString()}`);
+      }
+    }
+  }
+}
+
 function summarizeDappRequest(
   method: string,
   params: Record<string, unknown>,
-): { title: string; rows: Array<{ label: string; value: string }>; isPrivate: boolean } {
+): {
+  title: string;
+  rows: Array<{ label: string; value: string }>;
+  payloadPreview?: string;
+  isPrivate: boolean;
+} {
   switch (method) {
     case "connect": {
       const scope = parseConnectScope(params.scope);
@@ -751,36 +964,44 @@ function summarizeDappRequest(
         isPrivate: true,
       };
     case "executeContractPrivate": {
-      const amount = BigInt(String(params.amount ?? "0"));
-      const denom = String(params.denom ?? "uanml");
-      const proofs = Array.isArray(params.membershipProofs) ? params.membershipProofs.length : 0;
+      const normalized = validateExecuteContractPrivateParams(params);
+      const proofs = normalized.membershipProofs?.length ?? 0;
       return {
-        title: String(params.title || "Private Contract Call"),
+        title: "Private Contract Call",
         rows: [
-          { label: "Contract", value: `${String(params.contract ?? "").slice(0, 18)}…` },
+          { label: "Method", value: normalized.contractMethod },
+          { label: "Contract", value: normalized.contract },
           {
             label: "Shielded Deposit",
-            value: amount > 0n ? `${formatMicro(amount.toString())} ${denomSymbol(denom)}` : "None (gas only)",
+            value:
+              normalized.amount > 0n
+                ? `${formatMicro(normalized.amount.toString())} ${denomSymbol(normalized.denom)}`
+                : "None (gas only)",
           },
+          { label: "Wasm Gas Limit", value: normalized.wasmGasLimit.toLocaleString() },
           ...(proofs > 0
             ? [{ label: "Identity Proof", value: `${proofs} Anonymous ZK Proof${proofs === 1 ? "" : "s"}` }]
             : []),
           { label: "Privacy", value: "Anonymous (Zero-Knowledge)" },
         ],
+        payloadPreview: normalized.payloadPreview,
         isPrivate: true,
       };
     }
     case "executeContract": {
       const priv = Boolean(params.privateDeposit);
       const dep = params.privateDeposit as { denom: string; amount: string } | undefined;
+      const parsed = parseContractMsg(params.msg);
       return {
         title: priv ? "Private Contract Call" : "Contract Call",
         rows: [
-          { label: "Contract", value: `${String(params.contract ?? "").slice(0, 18)}…` },
+          { label: "Method", value: parsed.contractMethod },
+          { label: "Contract", value: String(params.contract ?? "").trim() },
           ...(dep
             ? [{ label: "Deposit", value: `${formatMicro(dep.amount)} ${denomSymbol(dep.denom)}` }]
             : []),
         ],
+        payloadPreview: parsed.payloadPreview,
         isPrivate: priv,
       };
     }
@@ -815,6 +1036,7 @@ function enqueueApproval(
     params,
     summaryTitle: summary.title,
     summaryRows: summary.rows,
+    payloadPreview: summary.payloadPreview,
     isPrivate: summary.isPrivate,
     createdAt: Date.now(),
   };
@@ -892,14 +1114,18 @@ async function handleDappRequest(msg: {
       return {
         scope: "fvk",
         fullViewingKey: keys.fullViewingKey,
+        fvk: keys.fullViewingKey,
         incomingViewingKey: keys.incomingViewingKey,
+        ivk: keys.incomingViewingKey,
         outgoingViewingKey: keys.outgoingViewingKey,
+        ovk: keys.outgoingViewingKey,
       };
     }
     if (grantedScope === "ivk") {
       return {
         scope: "ivk",
         incomingViewingKey: keys.incomingViewingKey,
+        ivk: keys.incomingViewingKey,
       };
     }
     throw new Error(
@@ -932,6 +1158,9 @@ async function handleDappRequest(msg: {
   if (!ALLOWED_DAPP_WRITE_METHODS.has(method)) {
     throw new Error(`Unsupported Earth Wallet method: ${method}`);
   }
+
+  // Validate dApp write inputs before opening an approval popup
+  validateDappWriteParams(method, params);
 
   // Every write action requires explicit user confirmation in the popup
   return enqueueApproval(origin, title, method, params);
@@ -995,7 +1224,10 @@ async function handlePopupRequest(msg: {
     case "UNLOCK": {
       const meta = await vault.unlock(String(payload.password ?? ""));
       const snap = await buildAccountSnapshot(meta, undefined, true);
-      void broadcastApprovedTabs("accountsChanged", (sc) => buildAccountSnapshot(meta, sc, false));
+      // Never include viewing keys in unsolicited broadcasts
+      void broadcastApprovedTabs("accountsChanged", (sc) =>
+        buildAccountSnapshot(meta, sc, false, false),
+      );
       return snap;
     }
 
@@ -1008,7 +1240,10 @@ async function handlePopupRequest(msg: {
     case "SWITCH_WALLET": {
       const meta = await vault.switchActive(String(payload.id));
       const snap = await buildAccountSnapshot(meta, undefined, true);
-      void broadcastApprovedTabs("accountsChanged", (sc) => buildAccountSnapshot(meta, sc, false));
+      // Never include viewing keys in unsolicited broadcasts
+      void broadcastApprovedTabs("accountsChanged", (sc) =>
+        buildAccountSnapshot(meta, sc, false, false),
+      );
       return snap;
     }
 

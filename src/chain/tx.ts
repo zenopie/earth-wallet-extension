@@ -5,7 +5,7 @@ import { secp256k1 } from "@noble/curves/secp256k1";
 import { x25519 } from "@noble/curves/ed25519";
 import { sha256 } from "@noble/hashes/sha256";
 import { base64 } from "@scure/base";
-import { EARTH_CHAIN_ID, NetworkSettings, UERTH } from "./config";
+import { EARTH_CHAIN_ID, MIN_GAS_PRICE_UERTH, NetworkSettings, UERTH } from "./config";
 import {
   ProtoAction,
   ProtoBundle,
@@ -74,6 +74,7 @@ import {
   appSignalField,
   assetId,
   bytesField,
+  countryField,
   dummyOutCiphertext,
   encryptOutCiphertext,
   encryptV1NoteWithEsk,
@@ -864,8 +865,234 @@ async function broadcastUnsignedPrivateTx(params: {
 
 // MARK: - High-level Private Actions
 
-const PRIVATE_ACTION_GAS = 8_000_000n;
-const PRIVATE_FEE_UERTH = 50_000n; // 0.05 ERTH (safely covers ~8M gas at 0.005 uerth/gas)
+export const DEFAULT_BUNDLE_GAS = 100_000n;
+export const DEFAULT_ACTION_GAS = 2_300_000n; // ProofVerificationGas (2M) + 2 * NoteGas (150k)
+export const BASE_PRIVATE_WASM_GAS = 100_000n;
+export const DEFAULT_MEMBERSHIP_PROOF_GAS = 2_000_000n;
+export const DEFAULT_NOTE_GAS = 150_000n;
+export const MIN_PRIVATE_FEE_UERTH = 10_000n;
+const CLOCK_MARGIN_SECONDS = 60n;
+
+export function computePrivateGasAndFee(params: {
+  actionCount: number;
+  extraActionGas?: bigint;
+  msgBytesLen?: number;
+  minGasPriceUerth?: number;
+  minFeeUerth?: bigint;
+}): { gasLimit: bigint; feeUerth: bigint } {
+  const actions = BigInt(Math.max(1, params.actionCount));
+  const bundleGas = DEFAULT_BUNDLE_GAS + actions * DEFAULT_ACTION_GAS;
+  const estimatedTxBytes = actions * 16_000n + BigInt(Math.max(0, params.msgBytesLen ?? 0)) + 2_000n;
+  const txSizeGas = estimatedTxBytes * 10n;
+  const usedGas = bundleGas + (params.extraActionGas ?? 0n) + txSizeGas;
+  // ~10% + 250k headroom: safely above actual gas consumed and well below 2x PrivateGasCeiling.
+  const gasLimit = usedGas + usedGas / 10n + 250_000n;
+  const pricePpm = BigInt(Math.round((params.minGasPriceUerth ?? MIN_GAS_PRICE_UERTH) * 1_000_000));
+  const requiredFee = (gasLimit * pricePpm + 999_999n) / 1_000_000n;
+  const minFee = params.minFeeUerth ?? MIN_PRIVATE_FEE_UERTH;
+  const feeUerth = requiredFee > minFee ? requiredFee : minFee;
+  return { gasLimit, feeUerth };
+}
+
+export function computePrivateWasmGasAndFee(params: {
+  actionCount: number;
+  wasmGasLimit: bigint;
+  msgBytesLen?: number;
+  minGasPriceUerth?: number;
+  minFeeUerth?: bigint;
+}): { gasLimit: bigint; feeUerth: bigint } {
+  return computePrivateGasAndFee({
+    actionCount: params.actionCount,
+    extraActionGas: BASE_PRIVATE_WASM_GAS + params.wasmGasLimit,
+    msgBytesLen: params.msgBytesLen,
+    minGasPriceUerth: params.minGasPriceUerth,
+    minFeeUerth: params.minFeeUerth,
+  });
+}
+
+function planBundleWithDynamicFee(params: {
+  keys: EarthWalletKeys;
+  state: SyncedWalletState;
+  baseReleases?: Record<string, bigint>;
+  payments?: Array<{
+    recipientShieldedAddress: string;
+    denom: string;
+    value: bigint;
+    memo?: string;
+  }>;
+  extraActionGas?: bigint;
+  msgBytesLen?: number;
+  minFeeUerth?: bigint;
+}): { planned: PlannedBundle; gasLimit: bigint; fee: bigint } {
+  let actionCount = 2;
+  let gasLimit = 0n;
+  let fee = 0n;
+  let planned: PlannedBundle | null = null;
+  for (let pass = 0; pass < 4; pass++) {
+    const est = computePrivateGasAndFee({
+      actionCount,
+      extraActionGas: params.extraActionGas,
+      msgBytesLen: params.msgBytesLen,
+      minFeeUerth: params.minFeeUerth,
+    });
+    gasLimit = est.gasLimit;
+    fee = est.feeUerth;
+    const releases: Record<string, bigint> = { ...(params.baseReleases ?? {}) };
+    releases[UERTH] = (releases[UERTH] ?? 0n) + fee;
+    planned = planBundle({
+      keys: params.keys,
+      state: params.state,
+      releases,
+      payments: params.payments,
+    });
+    if (planned.actions.length === actionCount) break;
+    actionCount = planned.actions.length;
+  }
+  return { planned: planned!, gasLimit, fee };
+}
+
+function u64Hex(v: bigint | number): string {
+  const b = typeof v === "bigint" ? v : BigInt(Math.max(0, Math.trunc(v)));
+  return "0x" + b.toString(16);
+}
+
+interface LeaseBoundsResponse {
+  blockTime: bigint;
+  activationMarginSeconds: bigint;
+  handleLeaseSeconds: bigint;
+  handleClaimBound: bigint;
+  caretakerLeaseSeconds: bigint;
+  caretakerCastBound: bigint;
+  claimEarliestDay: bigint;
+}
+
+async function fetchLeaseBounds(lcdUrl: string): Promise<LeaseBoundsResponse> {
+  const res = await fetch(`${lcdUrl}/earth/personhood/v1/lease_bounds`);
+  if (!res.ok) {
+    throw new Error(`Failed to query lease bounds (HTTP ${res.status})`);
+  }
+  const j = (await res.json()) as Record<string, string | number | undefined>;
+  const i64 = (k: string): bigint => {
+    const v = j[k];
+    if (v === undefined || v === null || v === "") return 0n;
+    return BigInt(String(v));
+  };
+  return {
+    blockTime: i64("block_time"),
+    activationMarginSeconds: i64("activation_margin_seconds"),
+    handleLeaseSeconds: i64("handle_lease_seconds"),
+    handleClaimBound: i64("handle_claim_bound"),
+    caretakerLeaseSeconds: i64("caretaker_lease_seconds"),
+    caretakerCastBound: i64("caretaker_cast_bound"),
+    claimEarliestDay: i64("claim_earliest_day"),
+  };
+}
+
+function computePredecessorBound(chainBound: bigint): bigint {
+  if (chainBound <= 0n) return 0n;
+  const raw = chainBound - CLOCK_MARGIN_SECONDS;
+  if (raw <= 0n) return 0n;
+  const floored = (raw / 3600n) * 3600n;
+  return floored < chainBound ? floored : chainBound - 1n;
+}
+
+interface BallotInputsResponse {
+  scope: bigint;
+  excludedDsc: bigint;
+  excludedCountry: bigint;
+  maxActivation: bigint;
+  round: bigint;
+  maxPredecessor: bigint;
+}
+
+async function fetchBallotInputs(lcdUrl: string, proposalId: bigint): Promise<BallotInputsResponse | null> {
+  try {
+    const res = await fetch(`${lcdUrl}/earth/assembly/v1/ballot_inputs?proposal_id=${proposalId}`);
+    if (!res.ok) return null;
+    const j = (await res.json()) as Record<string, string | number | undefined>;
+    const parseB64Field = (k: string): bigint => {
+      const s = typeof j[k] === "string" ? j[k] : "";
+      if (!s) return 0n;
+      const bytes = base64.decode(s);
+      return bytes.length === 0 ? 0n : frFromBytesStrict(bytes);
+    };
+    const parseU64 = (k: string, fallback: bigint): bigint => {
+      const v = j[k];
+      if (v === undefined || v === null || v === "") return fallback;
+      return BigInt(String(v));
+    };
+    return {
+      scope: parseB64Field("scope"),
+      excludedDsc: parseB64Field("excluded_dsc"),
+      excludedCountry: parseB64Field("excluded_country"),
+      maxActivation: parseU64("max_activation", NO_BOUND),
+      round: parseU64("round", 0n),
+      maxPredecessor: parseU64("max_predecessor", 0n),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function buildSetCaretakerSighashFields(params: {
+  percentages: ReadonlyArray<{ optionId: number; percent: number }>;
+  root: bigint;
+  nullifier: bigint;
+  maxPredecessor: bigint;
+}): bigint[] {
+  const fields: bigint[] = [];
+  for (const e of params.percentages) {
+    fields.push(BigInt(e.optionId), BigInt(e.percent));
+  }
+  fields.push(params.root, params.nullifier, params.maxPredecessor);
+  return fields;
+}
+
+export function buildBindHandleSighashFields(params: {
+  handle: string;
+  ownerPk: bigint;
+  ekPub: Uint8Array;
+  root: bigint;
+  nullifier: bigint;
+  maxPredecessor: bigint;
+}): bigint[] {
+  return [
+    utf8Field(params.handle),
+    params.handle ? params.ownerPk : 0n,
+    params.handle ? bytesField(params.ekPub) : bytesField(new Uint8Array(0)),
+    params.root,
+    params.nullifier,
+    params.maxPredecessor,
+  ];
+}
+
+export function buildVoteProposalSighashFields(params: {
+  proposalId: bigint;
+  option: number;
+  root: bigint;
+  nullifier: bigint;
+}): bigint[] {
+  return [params.proposalId, BigInt(params.option), params.root, params.nullifier];
+}
+
+export function buildClaimAnmlDaysSighashFields(params: {
+  firstDay: bigint;
+  day: bigint;
+  pc: bigint;
+  ciphertext: Uint8Array;
+  root: bigint;
+  nullifiers: readonly bigint[];
+}): bigint[] {
+  return [
+    params.firstDay,
+    params.day,
+    params.pc,
+    bytesField(params.ciphertext),
+    params.root,
+    BigInt(params.nullifiers.length),
+    ...params.nullifiers,
+  ];
+}
 
 export async function sendShieldedOrUnshield(params: {
   keys: EarthWalletKeys;
@@ -880,19 +1107,17 @@ export async function sendShieldedOrUnshield(params: {
   const latest = await fetchLatestBlock(params.network.lcdUrl);
   const timeoutHeight = BigInt(latest.height + 50);
   const isUnshield = params.recipient.startsWith("earth1");
-  const fee = PRIVATE_FEE_UERTH;
-  const gasLimit = PRIVATE_ACTION_GAS;
   const memo = isUnshield ? (params.memo ?? "") : "";
 
-  const releases: Record<string, bigint> = { [UERTH]: fee };
+  const baseReleases: Record<string, bigint> = {};
   if (isUnshield) {
-    releases[params.denom] = (releases[params.denom] ?? 0n) + params.amount;
+    baseReleases[params.denom] = params.amount;
   }
 
-  const planned = planBundle({
+  const { planned, gasLimit, fee } = planBundleWithDynamicFee({
     keys: params.keys,
     state: params.state,
-    releases,
+    baseReleases,
     payments: isUnshield
       ? []
       : [
@@ -963,16 +1188,12 @@ export async function swapShielded(params: {
 }): Promise<BroadcastResult> {
   const latest = await fetchLatestBlock(params.network.lcdUrl);
   const timeoutHeight = BigInt(latest.height + 50);
-  const fee = PRIVATE_FEE_UERTH;
-  const gasLimit = PRIVATE_ACTION_GAS;
 
-  const releases: Record<string, bigint> = { [UERTH]: fee };
-  releases[params.denomIn] = (releases[params.denomIn] ?? 0n) + params.amountIn;
-
-  const planned = planBundle({
+  const { planned, gasLimit, fee } = planBundleWithDynamicFee({
     keys: params.keys,
     state: params.state,
-    releases,
+    baseReleases: { [params.denomIn]: params.amountIn },
+    extraActionGas: DEFAULT_NOTE_GAS * 2n,
   });
 
   const rho = randomFr();
@@ -1071,22 +1292,26 @@ export async function executeContractPrivate(params: {
     }
     JSON.parse(resolvedMsgJson);
   }
+  const resolvedMsgBytes = new TextEncoder().encode(resolvedMsgJson);
+  if (resolvedMsgBytes.length > 64 * 1024) {
+    throw new Error("Resolved private contract payload exceeds 64 KB");
+  }
   const latest = await fetchLatestBlock(params.network.lcdUrl);
   const timeoutHeight = BigInt(latest.height + 50);
-  const fee = PRIVATE_FEE_UERTH;
   const wasmGasLimit = params.wasmGasLimit ?? 1_500_000n;
-  const gasLimit = PRIVATE_ACTION_GAS + wasmGasLimit;
 
-  const releases: Record<string, bigint> = { [UERTH]: fee };
   const hasDeposit = Boolean(params.depositDenom && params.depositAmount && params.depositAmount > 0n);
+  const baseReleases: Record<string, bigint> = {};
   if (hasDeposit && params.depositDenom && params.depositAmount) {
-    releases[params.depositDenom] = (releases[params.depositDenom] ?? 0n) + params.depositAmount;
+    baseReleases[params.depositDenom] = params.depositAmount;
   }
 
-  const planned = planBundle({
+  const { planned, gasLimit, fee } = planBundleWithDynamicFee({
     keys: params.keys,
     state: params.state,
-    releases,
+    baseReleases,
+    extraActionGas: BASE_PRIVATE_WASM_GAS + wasmGasLimit,
+    msgBytesLen: resolvedMsgBytes.length,
   });
 
   let refundPc = 0n;
@@ -1155,13 +1380,17 @@ async function provePersonhoodMembership(params: {
   const root = idTree.root();
   const idSec = deriveIdSecretGeneration(params.keys.idChildKey, params.state.identityGeneration);
   const dscKey = frFromHexStrict(params.state.identityDscKeyHex);
-  const country =
-    params.state.identityCountry.length === 2
-      ? BigInt(
-          (params.state.identityCountry.charCodeAt(0) << 8) |
-            params.state.identityCountry.charCodeAt(1),
-        )
-      : 0n;
+  const country = countryField(params.state.identityCountry);
+  const activatedAt = BigInt(params.state.identityActivatedAt ?? 0);
+  const predecessorAt = BigInt(params.state.identityPredecessorAt ?? 0);
+  const maxAct = params.maxActivation ?? NO_BOUND;
+  const maxPred = params.maxPredecessor ?? NO_BOUND;
+  if (activatedAt > maxAct) {
+    throw new Error("Identity was activated too recently for this action.");
+  }
+  if (predecessorAt > maxPred) {
+    throw new Error("Identity replaced another too recently for this action.");
+  }
   const nf = scopeNullifier(idSec, params.scope);
   const { siblings } = idTree.path(params.state.identityIndex);
 
@@ -1169,8 +1398,8 @@ async function provePersonhoodMembership(params: {
     id_secret: fieldHex(idSec),
     dsc_key: fieldHex(dscKey),
     country: fieldHex(country),
-    activated_at: 0,
-    predecessor_at: 0,
+    activated_at: u64Hex(activatedAt),
+    predecessor_at: u64Hex(predecessorAt),
     leaf_index: params.state.identityIndex,
     siblings: siblings.map(fieldHex),
     root: fieldHex(root),
@@ -1179,10 +1408,25 @@ async function provePersonhoodMembership(params: {
     signal: fieldHex(params.signal),
     excluded_dsc: fieldHex(params.excludedDsc ?? 0n),
     excluded_country: fieldHex(params.excludedCountry ?? 0n),
-    max_activation: `0x${(params.maxActivation ?? NO_BOUND).toString(16)}`,
-    max_predecessor: `0x${(params.maxPredecessor ?? NO_BOUND).toString(16)}`,
+    max_activation: u64Hex(maxAct),
+    max_predecessor: u64Hex(maxPred),
   });
   return { proof, root, nullifier: nf };
+}
+
+function requireRegisteredIdentityContext(
+  keys: EarthWalletKeys,
+  state: SyncedWalletState,
+): { idTree: PoseidonMerkleTree; root: bigint; idSec: bigint } {
+  if (!state.identityRegistered || state.identityIndex === null || !state.identityDscKeyHex) {
+    throw new Error(
+      "Passport identity not registered on this wallet. Register via Earth Wallet mobile app first, then import the same recovery phrase here.",
+    );
+  }
+  const idTree = PoseidonMerkleTree.fromSerializedLeaves(state.identityTreeLeaves);
+  const root = idTree.root();
+  const idSec = deriveIdSecretGeneration(keys.idChildKey, state.identityGeneration);
+  return { idTree, root, idSec };
 }
 
 export async function setCaretakerAllocation(params: {
@@ -1192,20 +1436,38 @@ export async function setCaretakerAllocation(params: {
   prove: ProveFn;
   percentages: Array<{ optionId: number; percent: number }>;
 }): Promise<BroadcastResult> {
-  const latest = await fetchLatestBlock(params.network.lcdUrl);
+  const { root, idSec } = requireRegisteredIdentityContext(params.keys, params.state);
+  const [latest, leaseBounds] = await Promise.all([
+    fetchLatestBlock(params.network.lcdUrl),
+    params.percentages.length > 0 ? fetchLeaseBounds(params.network.lcdUrl) : Promise.resolve(null),
+  ]);
   const timeoutHeight = BigInt(latest.height + 50);
-  const fee = 70_000n;
-  const gasLimit = 10_500_000n;
   const sorted = [...params.percentages].sort((a, b) => a.optionId - b.optionId);
-  const planned = planBundle({
+
+  const predecessorAt = BigInt(params.state.identityPredecessorAt ?? 0);
+  let maxPredecessor = NO_BOUND;
+  if (sorted.length > 0 && leaseBounds) {
+    const bound = computePredecessorBound(leaseBounds.caretakerCastBound);
+    maxPredecessor = predecessorAt <= bound ? bound : NO_BOUND;
+  }
+
+  const scope = scopeField("caretaker");
+  const nf = scopeNullifier(idSec, scope);
+
+  const { planned, gasLimit, fee } = planBundleWithDynamicFee({
     keys: params.keys,
     state: params.state,
-    releases: { [UERTH]: fee },
+    extraActionGas: DEFAULT_MEMBERSHIP_PROOF_GAS + DEFAULT_NOTE_GAS * 4n,
+    msgBytesLen: 15_000,
   });
 
   const typeUrl = "/earth.personhood.v1.MsgSetCaretaker";
-  const msgFields: bigint[] = [];
-  for (const e of sorted) msgFields.push(BigInt(e.optionId), BigInt(e.percent));
+  const msgFields = buildSetCaretakerSighashFields({
+    percentages: sorted,
+    root,
+    nullifier: nf,
+    maxPredecessor,
+  });
   const sighash = computeTxSighash({
     typeUrl,
     bundleDigests: [planned.digest],
@@ -1221,8 +1483,10 @@ export async function setCaretakerAllocation(params: {
       keys: params.keys,
       state: params.state,
       prove: params.prove,
-      scope: scopeField("caretaker"),
+      scope,
       signal: sighash,
+      maxActivation: NO_BOUND,
+      maxPredecessor,
     }),
   ]);
 
@@ -1234,6 +1498,7 @@ export async function setCaretakerAllocation(params: {
       nullifier: frToBytes(membership.nullifier),
     },
     percentages: sorted,
+    maxPredecessor,
   });
 
   return broadcastUnsignedPrivateTx({
@@ -1255,14 +1520,25 @@ export async function voteHumanChamberProposal(params: {
   option: 1 | 2; // 1 = YES, 2 = NO
   round?: bigint;
 }): Promise<BroadcastResult> {
-  const latest = await fetchLatestBlock(params.network.lcdUrl);
+  const { root, idSec } = requireRegisteredIdentityContext(params.keys, params.state);
+  const [latest, ballot] = await Promise.all([
+    fetchLatestBlock(params.network.lcdUrl),
+    fetchBallotInputs(params.network.lcdUrl, params.proposalId),
+  ]);
   const timeoutHeight = BigInt(latest.height + 50);
-  const fee = 70_000n;
-  const gasLimit = 10_500_000n;
-  const planned = planBundle({
+
+  const round = ballot ? ballot.round : (params.round ?? 0n);
+  const scope = scopeField("proposal", params.proposalId, round);
+  if (ballot && ballot.scope !== 0n && ballot.scope !== scope) {
+    throw new Error("Node ballot scope does not match proposal scope");
+  }
+  const nf = scopeNullifier(idSec, scope);
+
+  const { planned, gasLimit, fee } = planBundleWithDynamicFee({
     keys: params.keys,
     state: params.state,
-    releases: { [UERTH]: fee },
+    extraActionGas: DEFAULT_MEMBERSHIP_PROOF_GAS + DEFAULT_NOTE_GAS * 2n,
+    msgBytesLen: 15_000,
   });
 
   const typeUrl = "/earth.assembly.v1.MsgVoteProposal";
@@ -1272,7 +1548,12 @@ export async function voteHumanChamberProposal(params: {
     memo: "",
     timeoutHeight,
     gasLimit,
-    msgFields: [params.proposalId, BigInt(params.option)],
+    msgFields: buildVoteProposalSighashFields({
+      proposalId: params.proposalId,
+      option: params.option,
+      root,
+      nullifier: nf,
+    }),
   });
 
   const [bundle, membership] = await Promise.all([
@@ -1281,8 +1562,12 @@ export async function voteHumanChamberProposal(params: {
       keys: params.keys,
       state: params.state,
       prove: params.prove,
-      scope: scopeField("proposal", params.proposalId, params.round ?? 0n),
+      scope,
       signal: sighash,
+      excludedDsc: ballot?.excludedDsc ?? 0n,
+      excludedCountry: ballot?.excludedCountry ?? 0n,
+      maxActivation: ballot?.maxActivation ?? NO_BOUND,
+      maxPredecessor: ballot?.maxPredecessor ?? NO_BOUND,
     }),
   ]);
 
@@ -1314,15 +1599,29 @@ export async function bindHandlePrivate(params: {
   prove: ProveFn;
   handle: string;
 }): Promise<BroadcastResult> {
-  const latest = await fetchLatestBlock(params.network.lcdUrl);
-  const timeoutHeight = BigInt(latest.height + 50);
-  const fee = 75_000n;
-  const gasLimit = 12_000_000n;
+  const { root, idSec } = requireRegisteredIdentityContext(params.keys, params.state);
   const cleanHandle = params.handle.trim().toLowerCase().replace(/^@/, "");
-  const planned = planBundle({
+  const [latest, leaseBounds] = await Promise.all([
+    fetchLatestBlock(params.network.lcdUrl),
+    cleanHandle ? fetchLeaseBounds(params.network.lcdUrl) : Promise.resolve(null),
+  ]);
+  const timeoutHeight = BigInt(latest.height + 50);
+
+  const predecessorAt = BigInt(params.state.identityPredecessorAt ?? 0);
+  let maxPredecessor = NO_BOUND;
+  if (cleanHandle && leaseBounds) {
+    const bound = computePredecessorBound(leaseBounds.handleClaimBound);
+    maxPredecessor = predecessorAt <= bound ? bound : NO_BOUND;
+  }
+
+  const scope = scopeField("handle");
+  const nf = scopeNullifier(idSec, scope);
+
+  const { planned, gasLimit, fee } = planBundleWithDynamicFee({
     keys: params.keys,
     state: params.state,
-    releases: { [UERTH]: fee },
+    extraActionGas: DEFAULT_MEMBERSHIP_PROOF_GAS + DEFAULT_NOTE_GAS * 3n,
+    msgBytesLen: 15_000,
   });
 
   const typeUrl = "/earth.personhood.v1.MsgBindHandle";
@@ -1332,11 +1631,14 @@ export async function bindHandlePrivate(params: {
     memo: "",
     timeoutHeight,
     gasLimit,
-    msgFields: [
-      utf8Field(cleanHandle),
-      cleanHandle ? params.keys.ownerPk : 0n,
-      cleanHandle ? bytesField(params.keys.ekPub) : bytesField(new Uint8Array(0)),
-    ],
+    msgFields: buildBindHandleSighashFields({
+      handle: cleanHandle,
+      ownerPk: params.keys.ownerPk,
+      ekPub: params.keys.ekPub,
+      root,
+      nullifier: nf,
+      maxPredecessor,
+    }),
   });
 
   const [bundle, membership] = await Promise.all([
@@ -1345,8 +1647,10 @@ export async function bindHandlePrivate(params: {
       keys: params.keys,
       state: params.state,
       prove: params.prove,
-      scope: scopeField("handle"),
+      scope,
       signal: sighash,
+      maxActivation: NO_BOUND,
+      maxPredecessor,
     }),
   ]);
 
@@ -1359,6 +1663,7 @@ export async function bindHandlePrivate(params: {
     },
     handle: cleanHandle,
     address: cleanHandle ? params.keys.shieldedAddress : "",
+    maxPredecessor,
   });
 
   return broadcastUnsignedPrivateTx({
@@ -1386,13 +1691,21 @@ export async function claimAnmlDaysPrivate(params: {
   const today = BigInt(Math.floor(latest.timeUnix / 86400));
   const numDays = BigInt(Math.max(1, Math.min(7, params.days ?? 1)));
   const firstDay = today - numDays + 1n;
-  const fee = 70_000n;
-  const gasLimit = 10_500_000n;
+  if (firstDay <= 1n) {
+    throw new Error(`Invalid claim day range (${firstDay}..${today})`);
+  }
+  const maxActivation = (firstDay - 1n) * 86400n - 1n;
+  const activatedAt = BigInt(params.state.identityActivatedAt ?? 0);
+  const predecessorAt = BigInt(params.state.identityPredecessorAt ?? 0);
+  if (activatedAt > maxActivation) {
+    throw new Error("Identity was activated too recently to claim ANML for this day range.");
+  }
 
-  const planned = planBundle({
+  const { planned, gasLimit, fee } = planBundleWithDynamicFee({
     keys: params.keys,
     state: params.state,
-    releases: { [UERTH]: fee },
+    extraActionGas: DEFAULT_MEMBERSHIP_PROOF_GAS + DEFAULT_NOTE_GAS * (1n + numDays),
+    msgBytesLen: 15_500,
   });
 
   const rho = randomFr();
@@ -1400,27 +1713,11 @@ export async function claimAnmlDaysPrivate(params: {
   const outPc = notePc(params.keys.ownerPk, rho, rcm);
   const outCt = encryptV2BlindNote({ ekPub: params.keys.ekPub, rho, rcm });
 
-  const typeUrl = "/earth.personhood.v1.MsgClaimAnmlDays";
-  const sighash = computeTxSighash({
-    typeUrl,
-    bundleDigests: [planned.digest],
-    memo: "",
-    timeoutHeight,
-    gasLimit,
-    msgFields: [firstDay, today, outPc, bytesField(outCt)],
-  });
-
   const idTree = PoseidonMerkleTree.fromSerializedLeaves(params.state.identityTreeLeaves);
   const root = idTree.root();
   const idSec = deriveIdSecretGeneration(params.keys.idChildKey, params.state.identityGeneration);
   const dscKey = frFromHexStrict(params.state.identityDscKeyHex);
-  const country =
-    params.state.identityCountry.length === 2
-      ? BigInt(
-          (params.state.identityCountry.charCodeAt(0) << 8) |
-            params.state.identityCountry.charCodeAt(1),
-        )
-      : 0n;
+  const country = countryField(params.state.identityCountry);
   const { siblings } = idTree.path(params.state.identityIndex);
 
   const scopes: bigint[] = [];
@@ -1432,6 +1729,24 @@ export async function claimAnmlDaysPrivate(params: {
     scopes.push(sc);
     nfs.push(nf);
   }
+  const activeNfBigInts = nfs.slice(0, Number(numDays));
+
+  const typeUrl = "/earth.personhood.v1.MsgClaimAnmlDays";
+  const sighash = computeTxSighash({
+    typeUrl,
+    bundleDigests: [planned.digest],
+    memo: "",
+    timeoutHeight,
+    gasLimit,
+    msgFields: buildClaimAnmlDaysSighashFields({
+      firstDay,
+      day: today,
+      pc: outPc,
+      ciphertext: outCt,
+      root,
+      nullifiers: activeNfBigInts,
+    }),
+  });
 
   const [bundle, claimProof] = await Promise.all([
     proveBundle(planned, params.keys, sighash, params.prove),
@@ -1439,19 +1754,19 @@ export async function claimAnmlDaysPrivate(params: {
       id_secret: fieldHex(idSec),
       dsc_key: fieldHex(dscKey),
       country: fieldHex(country),
-      activated_at: 0,
-      predecessor_at: 0,
+      activated_at: u64Hex(activatedAt),
+      predecessor_at: u64Hex(predecessorAt),
       leaf_index: params.state.identityIndex,
       siblings: siblings.map(fieldHex),
       root: fieldHex(root),
       scopes: scopes.map(fieldHex),
       nullifiers: nfs.map(fieldHex),
       signal: fieldHex(sighash),
-      max_activation: 0,
+      max_activation: u64Hex(maxActivation),
     }),
   ]);
 
-  const activeNfs = nfs.slice(0, Number(numDays)).map(frToBytes);
+  const activeNfs = activeNfBigInts.map(frToBytes);
   const msgBytes = encodeMsgClaimAnmlDays({
     fee: bundle,
     claim: { proof: claimProof, root: frToBytes(root), nullifiers: activeNfs },

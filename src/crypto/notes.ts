@@ -16,6 +16,7 @@ import {
 } from "./fr";
 import { poseidon2Hash } from "./poseidon2";
 
+export const TAG_ID = frTag("earth.id");
 export const TAG_LEAF = frTag("earth.leaf");
 export const TAG_SN = frTag("earth.sn");
 export const TAG_PC = frTag("earth.pc");
@@ -93,6 +94,35 @@ export function appSignalField(chainId: string, contractAddr: string, payload: U
     utf8Field(chainId),
     utf8Field(contractAddr),
     bytesField(payload),
+  ]);
+}
+
+export function identityCommitment(idSecret: bigint): bigint {
+  return poseidon2Hash([TAG_ID, idSecret]);
+}
+
+export function countryField(cc: string): bigint {
+  if (cc.length !== 2) return 0n;
+  const c0 = cc.charCodeAt(0);
+  const c1 = cc.charCodeAt(1);
+  if (c0 < 0x41 || c0 > 0x5a || c1 < 0x41 || c1 > 0x5a) return 0n;
+  return BigInt((c0 << 8) | c1);
+}
+
+export function identityLeaf(
+  idc: bigint,
+  dscKey: bigint,
+  country: bigint,
+  activatedAt: bigint | number,
+  predecessorAt: bigint | number,
+): bigint {
+  return poseidon2Hash([
+    TAG_LEAF,
+    idc,
+    dscKey,
+    country,
+    BigInt(activatedAt),
+    BigInt(predecessorAt),
   ]);
 }
 

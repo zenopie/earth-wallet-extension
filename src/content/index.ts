@@ -51,6 +51,15 @@ window.addEventListener("message", (event) => {
 
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === "EARTH_PROVIDER_EVENT") {
+    const currentOrigin = window.location.origin;
+    if (
+      typeof message.expectedOrigin !== "string" ||
+      !currentOrigin ||
+      currentOrigin === "null" ||
+      currentOrigin !== message.expectedOrigin
+    ) {
+      return;
+    }
     window.postMessage(
       {
         source: RES_SOURCE,
@@ -58,7 +67,7 @@ chrome.runtime.onMessage.addListener((message) => {
         event: message.event,
         payload: message.payload,
       },
-      targetOrigin,
+      currentOrigin,
     );
   }
 });

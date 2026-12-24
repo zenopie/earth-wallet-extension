@@ -39,6 +39,7 @@ import {
 import {
   OUT_CIPHERTEXT_BYTES,
   assetId,
+  countryField,
   decryptOutCiphertext,
   decryptStakeNoteV2,
   decryptV1Note,
@@ -49,6 +50,8 @@ import {
   encryptStakeNoteV2,
   encryptV1NoteWithEsk,
   encryptV2BlindNote,
+  identityCommitment,
+  identityLeaf,
   noteCm,
   notePc,
   parseMemoRecord,
@@ -59,11 +62,23 @@ import {
 } from "./notes";
 import { PoseidonMerkleTree } from "./merkle";
 import {
+  buildBindHandleSighashFields,
+  buildClaimAnmlDaysSighashFields,
+  buildSetCaretakerSighashFields,
+  buildVoteProposalSighashFields,
+  computePrivateWasmGasAndFee,
   computeProtoBundleDigest,
   computeStakeFields,
   computeStakeVoteSighashFields,
 } from "../chain/tx";
-import { encodeAction, encodeMsgStakeVote, encodeStakeProof } from "../chain/proto";
+import {
+  encodeAction,
+  encodeMsgBindHandle,
+  encodeMsgSetCaretaker,
+  encodeMsgStakeVote,
+  encodeStakeProof,
+} from "../chain/proto";
+import { matchIdentityLeaf } from "../chain/sync";
 import { x25519 } from "@noble/curves/ed25519";
 
 const ABANDON_MNEMONIC =
@@ -522,5 +537,162 @@ describe("Earth Network (earth-3) Cryptography & Viewing Keys", () => {
       cur = indices[i] === 0 ? poseidon2Hash([cur, siblings[i]]) : poseidon2Hash([siblings[i], cur]);
     }
     expect(cur).toBe(tree.root());
+  });
+
+  it("C-6: derives 6-input IdentityLeaf with idc = H(TAG_ID, idSec) and matches fresh & switched leaves", () => {
+    const keys = deriveKeysFromMnemonic(ABANDON_MNEMONIC);
+    const idc = identityCommitment(keys.idSecret);
+    expect(idc).toBe(keys.idc);
+    expect(countryField("US")).toBe(0x5553n);
+    expect(countryField("FR")).toBe(0x4652n);
+    expect(countryField("")).toBe(0n);
+    expect(countryField("us")).toBe(0n);
+
+    const dscKey = 77n;
+    const activatedAt = 1_798_156_800; // earth-4 launch day
+    const freshLeaf = identityLeaf(idc, dscKey, countryField("US"), activatedAt, 0);
+    const switchedLeaf = identityLeaf(idc, dscKey, countryField("US"), activatedAt + 3600, activatedAt + 3600);
+
+    const tree = new PoseidonMerkleTree();
+    tree.appendLeaves([123n, freshLeaf]);
+    const matchFresh = matchIdentityLeaf({
+      idTree: tree,
+      leafTimes: [activatedAt - 10, activatedAt],
+      idSecret: keys.idSecret,
+      dscKey,
+      countryHint: "US",
+    });
+    expect(matchFresh).toEqual({
+      index: 1,
+      country: 0x5553n,
+      activatedAt,
+      predecessorAt: 0,
+    });
+
+    // Zero old leaf and append switched leaf (predecessorAt == activatedAt)
+    tree.setLeaf(1, 0n);
+    tree.appendLeaves([switchedLeaf]);
+    const matchSwitched = matchIdentityLeaf({
+      idTree: tree,
+      leafTimes: [activatedAt - 10, activatedAt, activatedAt + 3600],
+      idSecret: keys.idSecret,
+      dscKey,
+      countryHint: "US",
+    });
+    expect(matchSwitched).toEqual({
+      index: 2,
+      country: 0x5553n,
+      activatedAt: activatedAt + 3600,
+      predecessorAt: activatedAt + 3600,
+    });
+  });
+
+  it("C-7: computes dynamic gasLimit and CheckTx-passing fee for Zoo Casino wasmGasLimits", () => {
+    for (const wasmGasLimit of [1_500_000n, 3_550_000n, 6_000_000n, 8_000_000n]) {
+      const { gasLimit, feeUerth } = computePrivateWasmGasAndFee({
+        actionCount: 2,
+        wasmGasLimit,
+        msgBytesLen: 20_000,
+      });
+      const expectedActualUsed = 100_000n + 2n * 2_300_000n + 100_000n + wasmGasLimit + (32_000n + 20_000n + 2_000n) * 10n;
+      expect(gasLimit).toBeGreaterThan(expectedActualUsed);
+      expect(gasLimit).toBeLessThan(expectedActualUsed * 2n);
+      // Must pass CheckTx at 0.005 uerth/gas
+      const minCheckTxFee = (gasLimit * 5n + 999n) / 1000n;
+      expect(feeUerth).toBeGreaterThanOrEqual(minCheckTxFee);
+    }
+    // 6M wasmGasLimit must exceed legacy hardcoded 50_000n fee
+    const big = computePrivateWasmGasAndFee({
+      actionCount: 2,
+      wasmGasLimit: 6_000_000n,
+      msgBytesLen: 20_000,
+    });
+    expect(big.feeUerth).toBeGreaterThan(50_000n);
+  });
+
+  it("H-11: builds exact chain-order SighashFields & encodes maxPredecessor for personhood/assembly msgs", () => {
+    const keys = deriveKeysFromMnemonic(ABANDON_MNEMONIC);
+    const root = 1001n;
+    const nf = 2002n;
+    const maxPred = 1_798_000_000n;
+
+    const caretakerFields = buildSetCaretakerSighashFields({
+      percentages: [
+        { optionId: 1, percent: 60 },
+        { optionId: 3, percent: 40 },
+      ],
+      root,
+      nullifier: nf,
+      maxPredecessor: maxPred,
+    });
+    expect(caretakerFields).toEqual([1n, 60n, 3n, 40n, root, nf, maxPred]);
+
+    const handleFields = buildBindHandleSighashFields({
+      handle: "alice",
+      ownerPk: keys.ownerPk,
+      ekPub: keys.ekPub,
+      root,
+      nullifier: nf,
+      maxPredecessor: maxPred,
+    });
+    expect(handleFields.length).toBe(6);
+    expect(handleFields[1]).toBe(keys.ownerPk);
+    expect(handleFields[3]).toBe(root);
+    expect(handleFields[4]).toBe(nf);
+    expect(handleFields[5]).toBe(maxPred);
+
+    const voteFields = buildVoteProposalSighashFields({
+      proposalId: 42n,
+      option: 1,
+      root,
+      nullifier: nf,
+    });
+    expect(voteFields).toEqual([42n, 1n, root, nf]);
+
+    const claimFields = buildClaimAnmlDaysSighashFields({
+      firstDay: 20800n,
+      day: 20802n,
+      pc: 777n,
+      ciphertext: new Uint8Array(177).fill(1),
+      root,
+      nullifiers: [11n, 22n, 33n],
+    });
+    expect(claimFields.length).toBe(9);
+    expect(claimFields[0]).toBe(20800n);
+    expect(claimFields[1]).toBe(20802n);
+    expect(claimFields[2]).toBe(777n);
+    expect(claimFields[4]).toBe(root);
+    expect(claimFields[5]).toBe(3n);
+    expect(claimFields.slice(6)).toEqual([11n, 22n, 33n]);
+
+    const dummyBundle = { actions: [], balances: [], bindingSig: new Uint8Array(96) };
+    const dummyMem = { proof: new Uint8Array(4), root: frToBytes(root), nullifier: frToBytes(nf) };
+    const ctWithPred = encodeMsgSetCaretaker({
+      fee: dummyBundle,
+      membership: dummyMem,
+      percentages: [{ optionId: 1, percent: 100 }],
+      maxPredecessor: maxPred,
+    });
+    const ctWithoutPred = encodeMsgSetCaretaker({
+      fee: dummyBundle,
+      membership: dummyMem,
+      percentages: [{ optionId: 1, percent: 100 }],
+    });
+    expect(ctWithPred.length).toBeGreaterThan(ctWithoutPred.length);
+
+    const bhWithPred = encodeMsgBindHandle({
+      fee: dummyBundle,
+      membership: dummyMem,
+      handle: "alice",
+      address: keys.shieldedAddress,
+      maxPredecessor: maxPred,
+    });
+    const bhWithoutPred = encodeMsgBindHandle({
+      fee: dummyBundle,
+      membership: dummyMem,
+      handle: "alice",
+      address: keys.shieldedAddress,
+    });
+    expect(bhWithPred.length).toBeGreaterThan(bhWithoutPred.length);
   });
 });

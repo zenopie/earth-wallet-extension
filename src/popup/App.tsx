@@ -378,11 +378,47 @@ export default function App() {
           <div className="card">
             <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 8 }}>{req.summaryTitle}</div>
             {req.summaryRows.map((r, i) => (
-              <div key={i} className="row">
-                <span className="muted">{r.label}</span>
-                <span style={{ fontWeight: 600, fontSize: 12.5, textAlign: "right" }}>{r.value}</span>
+              <div key={i} className="row" style={{ alignItems: "flex-start", gap: 10 }}>
+                <span className="muted" style={{ flexShrink: 0 }}>
+                  {r.label}
+                </span>
+                <span
+                  className={r.label === "Contract" || r.label === "Method" ? "mono" : undefined}
+                  style={{
+                    fontWeight: 600,
+                    fontSize: 12,
+                    textAlign: "right",
+                    wordBreak: "break-all",
+                  }}
+                >
+                  {r.value}
+                </span>
               </div>
             ))}
+            {req.payloadPreview && (
+              <div style={{ marginTop: 10 }}>
+                <div className="eyebrow" style={{ marginBottom: 4 }}>
+                  Payload Preview
+                </div>
+                <pre
+                  className="mono"
+                  style={{
+                    margin: 0,
+                    padding: 8,
+                    borderRadius: 8,
+                    background: "rgba(0, 0, 0, 0.25)",
+                    fontSize: 11,
+                    lineHeight: 1.4,
+                    maxHeight: 120,
+                    overflow: "auto",
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-all",
+                  }}
+                >
+                  {req.payloadPreview}
+                </pre>
+              </div>
+            )}
           </div>
 
           {error && <div className="error-box">{error}</div>}

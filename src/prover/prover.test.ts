@@ -12,7 +12,17 @@ import {
 } from "../crypto/grumpkin";
 import { deriveKeysFromMnemonic } from "../crypto/keys";
 import { PoseidonMerkleTree } from "../crypto/merkle";
-import { assetId, noteCm, noteNf, notePc } from "../crypto/notes";
+import {
+  assetId,
+  countryField,
+  identityCommitment,
+  identityLeaf,
+  noteCm,
+  noteNf,
+  notePc,
+  scopeField,
+  scopeNullifier,
+} from "../crypto/notes";
 import { EXPECTED_PROOF_BYTES, EarthLocalProver } from "./localProver";
 
 const ABANDON =
@@ -82,6 +92,60 @@ describe("Local UltraHonk Prover (earth-3, bb.js v5.0.0 + noir_js beta.22)", () 
       expect(res.proof.length).toBe(EXPECTED_PROOF_BYTES);
       expect(res.publicInputs.length).toBe(8);
       const ok = await prover.verify("action", res.proof, res.publicInputs);
+      expect(ok).toBe(true);
+    } finally {
+      await prover.destroy();
+    }
+  }, 60_000);
+
+  it("proves and verifies a real membership circuit using 6-input IdentityLeaf with non-zero activated_at & predecessor_at", async () => {
+    const prover = new EarthLocalProver(async (kind) => {
+      const p = resolve(__dirname, `../../public/circuits/${kind}.json`);
+      return JSON.parse(readFileSync(p, "utf8")) as CompiledCircuit;
+    });
+
+    try {
+      const keys = deriveKeysFromMnemonic(ABANDON);
+      const idSec = keys.idSecret;
+      const idc = identityCommitment(idSec);
+      const dscKey = 123456789n;
+      const country = countryField("US");
+      const activatedAt = 1_798_156_800n;
+      const predecessorAt = 1_798_000_000n;
+      const leaf = identityLeaf(idc, dscKey, country, activatedAt, predecessorAt);
+
+      const tree = new PoseidonMerkleTree();
+      tree.appendLeaves([leaf]);
+      const root = tree.root();
+      const { siblings } = tree.path(0);
+
+      const scope = scopeField("app", 1n, 2n);
+      const nf = scopeNullifier(idSec, scope);
+      const signal = 9999n;
+      const noBound = (1n << 63n) - 1n;
+
+      const hex = (x: bigint) => "0x" + frToHex(x);
+      const res = await prover.prove("membership", {
+        id_secret: hex(idSec),
+        dsc_key: hex(dscKey),
+        country: hex(country),
+        activated_at: "0x" + activatedAt.toString(16),
+        predecessor_at: "0x" + predecessorAt.toString(16),
+        leaf_index: 0,
+        siblings: siblings.map(hex),
+        root: hex(root),
+        scope: hex(scope),
+        nullifier: hex(nf),
+        signal: hex(signal),
+        excluded_dsc: hex(0n),
+        excluded_country: hex(0n),
+        max_activation: "0x" + noBound.toString(16),
+        max_predecessor: "0x" + (activatedAt - 100n).toString(16),
+      });
+
+      expect(res.proof.length).toBe(EXPECTED_PROOF_BYTES);
+      expect(res.publicInputs.length).toBe(8);
+      const ok = await prover.verify("membership", res.proof, res.publicInputs);
       expect(ok).toBe(true);
     } finally {
       await prover.destroy();

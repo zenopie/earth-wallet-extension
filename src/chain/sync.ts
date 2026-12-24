@@ -7,20 +7,21 @@ import { bytesToHex, frFromHexStrict, frToHex, hexToBytes } from "../crypto/fr";
 import { EarthWalletKeys, deriveIdSecretGeneration } from "../crypto/keys";
 import { PoseidonMerkleTree } from "../crypto/merkle";
 import {
-  TAG_LEAF,
   assetId,
+  countryField,
   decryptOutCiphertext,
   decryptStakeNoteV2,
   decryptV1Note,
   decryptV1NoteWithEsk,
   decryptV2BlindNote,
+  identityCommitment,
+  identityLeaf,
   noteCm,
   noteNf,
   notePc,
   parseMemoRecord,
   stakeNf,
 } from "../crypto/notes";
-import { poseidon2Hash } from "../crypto/poseidon2";
 
 export const EXPECTED_NOTE_FORMAT = 3;
 export const EXPECTED_NOTE_FIELDS = [
@@ -102,6 +103,8 @@ export interface SyncedWalletState {
   lastSyncedAt: number;
   noteTreeLeaves: string[];
   identityTreeLeaves: string[];
+  /** Parallel unix timestamps (seconds) from `/identity` 5th element (`time`), 0 if absent. */
+  identityLeafTimes?: number[];
   stakeTreeLeaves: string[];
   notes: OwnedPoolNote[];
   outgoingNotes?: OutgoingNoteRecord[];
@@ -114,6 +117,8 @@ export interface SyncedWalletState {
   identityRegistered: boolean;
   identityCountry: string;
   identityDscKeyHex: string | null;
+  identityActivatedAt?: number;
+  identityPredecessorAt?: number;
   handle: string;
   /** Latest public balances (denom -> micro string) */
   publicBalances: Record<string, string>;
@@ -134,6 +139,7 @@ export function emptySyncedState(): SyncedWalletState {
     lastSyncedAt: 0,
     noteTreeLeaves: [],
     identityTreeLeaves: [],
+    identityLeafTimes: [],
     stakeTreeLeaves: [],
     notes: [],
     outgoingNotes: [],
@@ -145,6 +151,8 @@ export function emptySyncedState(): SyncedWalletState {
     identityRegistered: false,
     identityCountry: "",
     identityDscKeyHex: null,
+    identityActivatedAt: 0,
+    identityPredecessorAt: 0,
     handle: "",
     publicBalances: {},
     activity: [],
@@ -231,6 +239,46 @@ export function computeShieldedBalances(notes: readonly OwnedPoolNote[]): Record
   const out: Record<string, string> = {};
   for (const [denom, val] of totals) out[denom] = val.toString();
   return out;
+}
+
+export interface MatchedIdentityLeaf {
+  index: number;
+  country: bigint;
+  activatedAt: number;
+  predecessorAt: number;
+}
+
+/**
+ * Matches a live identity leaf in `idTree` against the chain's 6-input `IdentityLeaf`:
+ * `H(TAG_LEAF, H(TAG_ID, id_secret), dsc_key, country, activated_at, predecessor_at)`.
+ * Checks newest leaves first and tries both `predecessor_at = 0` (fresh passport) and
+ * `predecessor_at = activated_at` (switch / re-entry).
+ */
+export function matchIdentityLeaf(params: {
+  idTree: PoseidonMerkleTree;
+  leafTimes: readonly number[];
+  idSecret: bigint;
+  dscKey: bigint;
+  countryHint: string;
+}): MatchedIdentityLeaf | null {
+  const idc = identityCommitment(params.idSecret);
+  const hinted = countryField(params.countryHint);
+  const candidateCountries = hinted !== 0n ? [hinted, 0n] : [0n];
+
+  for (let i = params.idTree.size - 1; i >= 0; i--) {
+    const leaf = params.idTree.getLeaf(i);
+    if (leaf === 0n) continue;
+    const t = params.leafTimes[i] ?? 0;
+    const candidatePreds = t > 0 ? [0, t] : [0];
+    for (const c of candidateCountries) {
+      for (const pred of candidatePreds) {
+        if (identityLeaf(idc, params.dscKey, c, t, pred) === leaf) {
+          return { index: i, country: c, activatedAt: t, predecessorAt: pred };
+        }
+      }
+    }
+  }
+  return null;
 }
 
 interface PrivacyStatus {
@@ -501,7 +549,20 @@ export async function syncWalletWithIndexer(params: {
     .map((n) => ({ ...n, spent: spentSet.has(n.nfHex.toLowerCase()) }));
 
   // 5. Sync identity tree leaves & check if our registration leaf is live
+  // Migrate legacy sync states that did not persist per-leaf activation timestamps
+  if (
+    state.idCursor > 0 &&
+    (!Array.isArray(state.identityLeafTimes) || state.identityLeafTimes.length < state.idCursor)
+  ) {
+    state.idCursor = 0;
+    state.idZeroCursor = 0;
+    state.identityTreeLeaves = [];
+    state.identityLeafTimes = [];
+  }
   const idTree = PoseidonMerkleTree.fromSerializedLeaves(state.identityTreeLeaves);
+  const idLeafTimes: number[] = Array.isArray(state.identityLeafTimes)
+    ? [...state.identityLeafTimes]
+    : [];
 
   while (true) {
     const pageStart = state.idCursor - (state.idCursor % LIMIT);
@@ -509,13 +570,20 @@ export async function syncWalletWithIndexer(params: {
       `${baseUrl}/identity?from_index=${pageStart}&limit=${LIMIT}`,
     );
     const newLeaves: bigint[] = [];
-    for (const [idx, , leafHex, zeroedHeight] of page.leaves) {
+    const newTimes: number[] = [];
+    for (const [idx, , leafHex, zeroedHeight, leafTime] of page.leaves) {
       if (idx < state.idCursor) continue;
       const leaf = zeroedHeight ? 0n : frFromHexStrict(leafHex);
       newLeaves.push(leaf);
+      const t =
+        typeof leafTime === "number" && Number.isFinite(leafTime) && leafTime > 0
+          ? Math.trunc(leafTime)
+          : 0;
+      newTimes.push(t);
     }
     if (newLeaves.length > 0) {
       idTree.appendLeaves(newLeaves);
+      idLeafTimes.push(...newTimes);
       state.idCursor += newLeaves.length;
     }
     if (page.leaves.length < LIMIT || state.idCursor >= page.size) break;
@@ -535,21 +603,28 @@ export async function syncWalletWithIndexer(params: {
   // Re-check if our registration record matches a live leaf in idTree
   if (state.identityDscKeyHex) {
     const dscKey = frFromHexStrict(state.identityDscKeyHex);
-    const countryCode =
-      state.identityCountry.length === 2
-        ? BigInt((state.identityCountry.charCodeAt(0) << 8) | state.identityCountry.charCodeAt(1))
-        : 0n;
     const idSec = deriveIdSecretGeneration(keys.idChildKey, state.identityGeneration);
-    const expectedLeaf = poseidon2Hash([TAG_LEAF, idSec, dscKey, countryCode]);
-    let foundIdx: number | null = null;
-    for (let i = 0; i < idTree.size; i++) {
-      if (idTree.getLeaf(i) === expectedLeaf) {
-        foundIdx = i;
-        break;
+    const match = matchIdentityLeaf({
+      idTree,
+      leafTimes: idLeafTimes,
+      idSecret: idSec,
+      dscKey,
+      countryHint: state.identityCountry,
+    });
+    if (match) {
+      state.identityIndex = match.index;
+      state.identityRegistered = true;
+      state.identityActivatedAt = match.activatedAt;
+      state.identityPredecessorAt = match.predecessorAt;
+      if (match.country === 0n) {
+        state.identityCountry = "";
       }
+    } else {
+      state.identityIndex = null;
+      state.identityRegistered = false;
+      state.identityActivatedAt = 0;
+      state.identityPredecessorAt = 0;
     }
-    state.identityIndex = foundIdx;
-    state.identityRegistered = foundIdx !== null;
   }
 
   // 6. Sync stake notes + nullifiers
@@ -626,6 +701,7 @@ export async function syncWalletWithIndexer(params: {
 
   state.noteTreeLeaves = noteTree.serializeLeaves();
   state.identityTreeLeaves = idTree.serializeLeaves();
+  state.identityLeafTimes = idLeafTimes;
   state.stakeTreeLeaves = stakeTree.serializeLeaves();
   state.notes = finalNotes;
   state.outgoingNotes = Array.from(outgoingByPos.values()).sort((a, b) => a.position - b.position);
