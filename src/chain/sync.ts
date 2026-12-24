@@ -174,24 +174,54 @@ function parsePublicAmount(raw: string): { amount: bigint; denom: string } | nul
   return { amount: BigInt(m[1]), denom: m[2] };
 }
 
-export async function fetchKnownDenoms(lcdUrl: string): Promise<Map<string, string>> {
-  const map = new Map<string, string>();
-  const seedDenoms = [UERTH, UANML];
-  for (const d of seedDenoms) map.set(frToHex(assetId(d)), d);
+export interface ShieldedAssetsResponse {
+  assets?: Array<{ denom?: string }>;
+}
 
-  try {
-    const pools = await fetchJson<{ pools?: Array<{ pool_id?: string; id?: string; token_denom?: string }> }>(
-      `${lcdUrl}/earth/dex/v1/pools`,
-    );
-    for (const p of pools.pools ?? []) {
-      const id = p.pool_id ?? p.id;
-      if (p.token_denom) map.set(frToHex(assetId(p.token_denom)), p.token_denom);
-      if (id) map.set(frToHex(assetId(`dexlp/${id}`)), `dexlp/${id}`);
+export interface DexPoolsResponse {
+  pool?: Array<{
+    pool_id?: string | number;
+    id?: string | number;
+    reserve_token?: { denom?: string };
+    token_denom?: string;
+  }>;
+}
+
+export function mergeKnownDenomsFromResponses(
+  assetsResp?: ShieldedAssetsResponse | null,
+  poolsResp?: DexPoolsResponse | null,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  const register = (denom?: string) => {
+    if (denom && typeof denom === "string") {
+      map.set(frToHex(assetId(denom)), denom);
     }
-  } catch {
-    // Non-fatal: fallback to core denoms
+  };
+  register(UERTH);
+  register(UANML);
+
+  for (const a of assetsResp?.assets ?? []) {
+    register(a.denom);
+  }
+  for (const p of poolsResp?.pool ?? []) {
+    const id = p.pool_id ?? p.id;
+    register(p.reserve_token?.denom ?? p.token_denom);
+    if (id !== undefined && id !== null && String(id) !== "") {
+      register(`dexlp/${id}`);
+    }
   }
   return map;
+}
+
+export async function fetchKnownDenoms(lcdUrl: string): Promise<Map<string, string>> {
+  const [assetsRes, poolsRes] = await Promise.allSettled([
+    fetchJson<ShieldedAssetsResponse>(`${lcdUrl}/earth/shielded/v1/assets?pagination.limit=200`),
+    fetchJson<DexPoolsResponse>(`${lcdUrl}/earth/dex/v1/pool?pagination.limit=200`),
+  ]);
+  return mergeKnownDenomsFromResponses(
+    assetsRes.status === "fulfilled" ? assetsRes.value : null,
+    poolsRes.status === "fulfilled" ? poolsRes.value : null,
+  );
 }
 
 export async function fetchPublicBalances(
@@ -543,10 +573,14 @@ export async function syncWalletWithIndexer(params: {
     if (!page.complete) break;
   }
 
-  // Mark spent notes
+  // Mark spent notes & self-heal previously cached `asset/<hex>` denoms
   const finalNotes = Array.from(ownedByPos.values())
     .sort((a, b) => a.position - b.position)
-    .map((n) => ({ ...n, spent: spentSet.has(n.nfHex.toLowerCase()) }));
+    .map((n) => ({
+      ...n,
+      denom: knownDenoms.get(n.assetIdHex) ?? n.denom,
+      spent: spentSet.has(n.nfHex.toLowerCase()),
+    }));
 
   // 5. Sync identity tree leaves & check if our registration leaf is live
   // Migrate legacy sync states that did not persist per-leaf activation timestamps
@@ -708,7 +742,12 @@ export async function syncWalletWithIndexer(params: {
   state.identityLeafTimes = idLeafTimes;
   state.stakeTreeLeaves = stakeTree.serializeLeaves();
   state.notes = finalNotes;
-  state.outgoingNotes = Array.from(outgoingByPos.values()).sort((a, b) => a.position - b.position);
+  state.outgoingNotes = Array.from(outgoingByPos.values())
+    .sort((a, b) => a.position - b.position)
+    .map((n) => ({
+      ...n,
+      denom: knownDenoms.get(n.assetIdHex) ?? n.denom,
+    }));
   state.stakeNotes = Array.from(ownedStakeByPos.values()).map((n) => ({
     ...n,
     spent: spentStakeSet.has(n.nfHex.toLowerCase()),

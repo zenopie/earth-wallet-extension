@@ -45,10 +45,18 @@ import {
   SCOPE_RANK,
   parseConnectScope,
   summarizeDappRequest,
+  validateAddLiquidityParams,
+  validateBindHandleParams,
+  validateClaimAnmlParams,
   validateDappWriteParams,
   validateExecuteContractParams,
   validateExecuteContractPrivateParams,
+  validateRemoveLiquidityParams,
+  validateSendParams,
+  validateSetCaretakerParams,
   validateShieldParams,
+  validateSwapParams,
+  validateVoteProposalParams,
 } from "./validation";
 
 export type { ConnectScope };
@@ -330,30 +338,25 @@ async function executeWalletAction(
 
   switch (method) {
     case "send": {
-      const recipient = String(params.recipient ?? "").trim();
-      const denom = String(params.denom ?? UERTH);
-      const amount = String(params.amount ?? "0");
-      const mode = String(params.mode ?? (recipient.startsWith("erthz1") ? "shielded" : "public"));
-      const memo = typeof params.memo === "string" ? params.memo : "";
-
-      if (mode === "shielded" || recipient.startsWith("erthz1")) {
+      const normalized = validateSendParams(params);
+      if (normalized.isShielded) {
         await ensureSynced();
         res = await sendShieldedOrUnshield({
           keys,
           state,
           network,
           prove: offscreenProve,
-          recipient,
-          denom,
-          amount: BigInt(amount),
-          memo,
+          recipient: normalized.recipient,
+          denom: normalized.denom,
+          amount: normalized.amount,
+          memo: normalized.memo,
         });
         activity = {
-          kind: recipient.startsWith("earth1") ? "unshield" : "send",
-          summary: recipient.startsWith("earth1")
-            ? `Unshield to ${recipient.slice(0, 12)}…`
-            : `Private send to ${recipient.slice(0, 12)}…`,
-          amountText: `-${formatMicro(amount)} ${denomSymbol(denom)}`,
+          kind: normalized.isUnshield ? "unshield" : "send",
+          summary: normalized.isUnshield
+            ? `Unshield to ${normalized.recipient.slice(0, 12)}…`
+            : `Private send to ${normalized.recipient.slice(0, 12)}…`,
+          amountText: `-${formatMicro(normalized.amount.toString())} ${denomSymbol(normalized.denom)}`,
           txHash: res.txHash,
           paymentDisclosure: res.paymentDisclosure,
         };
@@ -361,15 +364,15 @@ async function executeWalletAction(
         res = await sendPublicTokens({
           keys,
           network,
-          toAddress: recipient,
-          denom,
-          amount,
-          memo,
+          toAddress: normalized.recipient,
+          denom: normalized.denom,
+          amount: normalized.amount.toString(),
+          memo: normalized.memo,
         });
         activity = {
           kind: "send",
-          summary: `Send to ${recipient.slice(0, 12)}…`,
-          amountText: `-${formatMicro(amount)} ${denomSymbol(denom)}`,
+          summary: `Send to ${normalized.recipient.slice(0, 12)}…`,
+          amountText: `-${formatMicro(normalized.amount.toString())} ${denomSymbol(normalized.denom)}`,
           txHash: res.txHash,
         };
       }
@@ -401,19 +404,14 @@ async function executeWalletAction(
     }
 
     case "swap": {
-      const denomIn = String(params.denomIn ?? UERTH);
-      const amountIn = String(params.amountIn ?? "0");
-      const denomOut = String(params.denomOut ?? UANML);
-      const minAmountOut = String(params.minAmountOut ?? "1");
-      const mode = String(params.mode ?? "shielded");
-
-      if (mode === "public" && denomOut === UANML) {
+      const normalized = validateSwapParams(params);
+      if (normalized.isPublicBuyAnml) {
         res = await buyAnmlPublic({
           keys,
           network,
-          denomIn,
-          amountIn,
-          minAmountOut,
+          denomIn: normalized.denomIn,
+          amountIn: normalized.amountIn.toString(),
+          minAmountOut: normalized.minAmountOut.toString(),
         });
       } else {
         await ensureSynced();
@@ -422,112 +420,113 @@ async function executeWalletAction(
           state,
           network,
           prove: offscreenProve,
-          denomIn,
-          amountIn: BigInt(amountIn),
-          denomOut,
-          minAmountOut: BigInt(minAmountOut),
+          denomIn: normalized.denomIn,
+          amountIn: normalized.amountIn,
+          denomOut: normalized.denomOut,
+          minAmountOut: normalized.minAmountOut,
         });
       }
       activity = {
         kind: "swap",
-        summary: `Swap ${denomSymbol(denomIn)} → ${denomSymbol(denomOut)}`,
-        amountText: `${formatMicro(amountIn)} ${denomSymbol(denomIn)}`,
+        summary: `Swap ${denomSymbol(normalized.denomIn)} → ${denomSymbol(normalized.denomOut)}`,
+        amountText: `${formatMicro(normalized.amountIn.toString())} ${denomSymbol(normalized.denomIn)}`,
         txHash: res.txHash,
       };
       break;
     }
 
     case "addLiquidity": {
+      const normalized = validateAddLiquidityParams(params);
       res = await addLiquidityPublic({
         keys,
         network,
-        poolId: Number(params.poolId),
-        amountA: String(params.amountA),
-        amountB: String(params.amountB),
-        denomA: typeof params.denomA === "string" ? params.denomA : undefined,
-        denomB: typeof params.denomB === "string" ? params.denomB : undefined,
-        minShares: String(params.minShares ?? "1"),
+        poolId: normalized.poolId,
+        amountA: normalized.amountA.toString(),
+        amountB: normalized.amountB.toString(),
+        denomA: normalized.denomA,
+        denomB: normalized.denomB,
+        minShares: normalized.minShares.toString(),
       });
       activity = {
         kind: "swap",
-        summary: `Add Liquidity Pool #${params.poolId}`,
-        amountText: `${formatMicro(String(params.amountA))} ERTH`,
+        summary: `Add Liquidity Pool #${normalized.poolId}`,
+        amountText: `${formatMicro(normalized.amountA.toString())} ${denomSymbol(normalized.denomA)}`,
         txHash: res.txHash,
       };
       break;
     }
 
     case "removeLiquidity": {
+      const normalized = validateRemoveLiquidityParams(params);
       res = await removeLiquidityPublic({
         keys,
         network,
-        poolId: Number(params.poolId),
-        shares: String(params.shares),
-        tokenDenom: typeof params.tokenDenom === "string" ? params.tokenDenom : undefined,
+        poolId: normalized.poolId,
+        shares: normalized.shares.toString(),
+        tokenDenom: normalized.tokenDenom,
       });
       activity = {
         kind: "swap",
-        summary: `Remove Liquidity Pool #${params.poolId}`,
-        amountText: `${formatMicro(String(params.shares))} LP`,
+        summary: `Remove Liquidity Pool #${normalized.poolId}`,
+        amountText: `${formatMicro(normalized.shares.toString())} LP`,
         txHash: res.txHash,
       };
       break;
     }
 
     case "claimAnml": {
+      const normalized = validateClaimAnmlParams(params);
       await ensureSynced();
-      const days = Number(params.days ?? 1);
       res = await claimAnmlDaysPrivate({
         keys,
         state,
         network,
         prove: offscreenProve,
-        days,
+        days: normalized.days,
       });
       activity = {
         kind: "claim",
-        summary: `Claimed ${days}d ANML`,
-        amountText: `+${days} ANML`,
+        summary: `Claimed ${normalized.days}d ANML`,
+        amountText: `+${normalized.days} ANML`,
         txHash: res.txHash,
       };
       break;
     }
 
     case "setCaretaker": {
+      const normalized = validateSetCaretakerParams(params);
       await ensureSynced();
-      const percentages = params.percentages as Array<{ optionId: number; percent: number }>;
       res = await setCaretakerAllocation({
         keys,
         state,
         network,
         prove: offscreenProve,
-        percentages,
+        percentages: normalized.percentages,
       });
       activity = {
         kind: "vote",
         summary: "Updated Caretaker split",
-        amountText: `${percentages.length} option${percentages.length === 1 ? "" : "s"}`,
+        amountText: `${normalized.percentages.length} option${normalized.percentages.length === 1 ? "" : "s"}`,
         txHash: res.txHash,
       };
       break;
     }
 
     case "voteProposal": {
+      const normalized = validateVoteProposalParams(params);
       await ensureSynced();
-      const proposalId = BigInt(String(params.proposalId));
-      const option = Number(params.option) === 1 ? 1 : 2;
       res = await voteHumanChamberProposal({
         keys,
         state,
         network,
         prove: offscreenProve,
-        proposalId,
-        option,
-        round: params.round != null ? BigInt(String(params.round)) : 0n,
+        proposalId: normalized.proposalId,
+        option: normalized.option,
+        round: normalized.round,
       });
       activity = {
         kind: "vote",
-        summary: `Voted ${option === 1 ? "YES" : "NO"} on Prop #${proposalId}`,
+        summary: `Voted ${normalized.option === 1 ? "YES" : "NO"} on Prop #${normalized.proposalId}`,
         amountText: "Human chamber",
         txHash: res.txHash,
       };
@@ -535,19 +534,19 @@ async function executeWalletAction(
     }
 
     case "bindHandle": {
+      const normalized = validateBindHandleParams(params);
       await ensureSynced();
-      const handle = String(params.handle ?? "");
       res = await bindHandlePrivate({
         keys,
         state,
         network,
         prove: offscreenProve,
-        handle,
+        handle: normalized.handle,
       });
       activity = {
         kind: "vote",
-        summary: handle ? `Bound handle @${handle}` : "Released handle",
-        amountText: handle ? `@${handle}` : "Released",
+        summary: normalized.handle ? `Bound handle @${normalized.handle}` : "Released handle",
+        amountText: normalized.handle ? `@${normalized.handle}` : "Released",
         txHash: res.txHash,
       };
       break;

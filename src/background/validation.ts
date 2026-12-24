@@ -17,6 +17,7 @@ export const SCOPE_RANK: Record<ConnectScope, number> = {
 export const MAX_PRIVATE_WASM_GAS_LIMIT = 10_000_000n;
 export const MAX_CONTRACT_MSG_BYTES = 64 * 1024;
 export const VALID_DENOM_RE = /^[a-zA-Z][a-zA-Z0-9/:._-]{2,127}$/;
+export const VALID_HANDLE_RE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
 
 export function parseConnectScope(raw: unknown): ConnectScope {
   if (raw === "fvk" || raw === "ivk" || raw === "identity") return raw;
@@ -64,6 +65,15 @@ export function parseOptionalNonNegativeBigIntParam(
   return parseNonNegativeBigIntParam(raw, fieldName, 0n);
 }
 
+function assertValidDenom(denom: string, fieldName: string, rejectShieldedOnly = false): void {
+  if (!VALID_DENOM_RE.test(denom) || denom.startsWith("derth/")) {
+    throw new Error(`Invalid ${fieldName} "${denom}"`);
+  }
+  if (rejectShieldedOnly && denom === UANML) {
+    throw new Error(`${fieldName} "${denom}" is shielded-only and cannot be used in public actions`);
+  }
+}
+
 export function parseContractMsg(rawMsg: unknown): {
   msgJson: string;
   contractMethod: string;
@@ -100,6 +110,61 @@ export function parseContractMsg(rawMsg: unknown): {
   return { msgJson, contractMethod: keys[0], payloadPreview };
 }
 
+export interface NormalizedSendParams {
+  recipient: string;
+  denom: string;
+  amount: bigint;
+  mode: "shielded" | "public";
+  isShielded: boolean;
+  isUnshield: boolean;
+  memo: string;
+}
+
+export function validateSendParams(params: Record<string, unknown>): NormalizedSendParams {
+  const recipient = typeof params.recipient === "string" ? params.recipient.trim() : "";
+  const isShieldedAddr = isValidShieldedAddress(recipient);
+  const isTransparentAddr = !isShieldedAddr && isValidTransparentAddress(recipient);
+  if (!isShieldedAddr && !isTransparentAddr) {
+    throw new Error("Invalid recipient address (expected valid erthz1… or earth1… address)");
+  }
+
+  let mode: "shielded" | "public";
+  if (params.mode === undefined || params.mode === null || params.mode === "") {
+    mode = isShieldedAddr ? "shielded" : "public";
+  } else if (params.mode === "shielded" || params.mode === "public") {
+    mode = params.mode;
+  } else {
+    throw new Error(`Invalid send mode "${String(params.mode)}" (expected "shielded" or "public")`);
+  }
+  if (isShieldedAddr && mode === "public") {
+    throw new Error("Cannot send publicly to a shielded erthz1… address");
+  }
+  const isShielded = mode === "shielded" || isShieldedAddr;
+  const isUnshield = isShielded && isTransparentAddr;
+
+  const denom =
+    typeof params.denom === "string" && params.denom.trim() ? params.denom.trim() : UERTH;
+  assertValidDenom(denom, "denom", !isShielded);
+  if (isUnshield && (denom === UANML || denom.startsWith("dexlp/"))) {
+    throw new Error(`Denom "${denom}" cannot be unshielded to a public address`);
+  }
+
+  const amount = parseNonNegativeBigIntParam(params.amount, "amount", 0n);
+  if (amount <= 0n || amount > MAX_NOTE_VALUE) {
+    throw new Error("Send amount must be positive and within note value bounds");
+  }
+
+  const memo = typeof params.memo === "string" ? params.memo : "";
+  if (isShielded && !isUnshield && new TextEncoder().encode(memo).length > 64) {
+    throw new Error("Shielded memo exceeds 64 bytes");
+  }
+  if (new TextEncoder().encode(memo).length > 256) {
+    throw new Error("Memo exceeds 256 bytes");
+  }
+
+  return { recipient, denom, amount, mode, isShielded, isUnshield, memo };
+}
+
 export interface NormalizedShieldParams {
   denom: string;
   amount: bigint;
@@ -110,9 +175,7 @@ export interface NormalizedShieldParams {
 export function validateShieldParams(params: Record<string, unknown>): NormalizedShieldParams {
   const denom =
     typeof params.denom === "string" && params.denom.trim() ? params.denom.trim() : UERTH;
-  if (!VALID_DENOM_RE.test(denom) || denom.startsWith("derth/") || denom === UANML) {
-    throw new Error(`Invalid shield denom "${denom}"`);
-  }
+  assertValidDenom(denom, "denom", true);
   const amount = parseNonNegativeBigIntParam(params.amount, "amount", 0n);
   if (amount <= 0n || amount > MAX_NOTE_VALUE) {
     throw new Error("Shield amount must be positive and within note value bounds");
@@ -135,6 +198,231 @@ export function validateShieldParams(params: Record<string, unknown>): Normalize
     throw new Error("Memo exceeds 64 bytes");
   }
   return { denom, amount, recipient, memo };
+}
+
+export interface NormalizedSwapParams {
+  denomIn: string;
+  amountIn: bigint;
+  denomOut: string;
+  minAmountOut: bigint;
+  mode: "shielded" | "public";
+  isPublicBuyAnml: boolean;
+}
+
+export function validateSwapParams(params: Record<string, unknown>): NormalizedSwapParams {
+  const denomIn =
+    typeof params.denomIn === "string" && params.denomIn.trim() ? params.denomIn.trim() : UERTH;
+  const denomOut =
+    typeof params.denomOut === "string" && params.denomOut.trim() ? params.denomOut.trim() : UANML;
+  assertValidDenom(denomIn, "denomIn", false);
+  assertValidDenom(denomOut, "denomOut", false);
+  if (denomIn === denomOut) {
+    throw new Error("denomIn and denomOut must differ");
+  }
+
+  let mode: "shielded" | "public";
+  if (params.mode === undefined || params.mode === null || params.mode === "") {
+    mode = "shielded";
+  } else if (params.mode === "shielded" || params.mode === "public") {
+    mode = params.mode;
+  } else {
+    throw new Error(`Invalid swap mode "${String(params.mode)}" (expected "shielded" or "public")`);
+  }
+
+  const isPublicBuyAnml = mode === "public" && denomOut === UANML;
+  if (isPublicBuyAnml && denomIn === UANML) {
+    throw new Error("Public buyAnml cannot use shielded-only uanml as denomIn");
+  }
+
+  const amountIn = parseNonNegativeBigIntParam(params.amountIn, "amountIn", 0n);
+  if (amountIn <= 0n || amountIn > MAX_NOTE_VALUE) {
+    throw new Error("Swap amountIn must be positive and within note value bounds");
+  }
+  const minAmountOut = parseNonNegativeBigIntParam(params.minAmountOut, "minAmountOut", 1n);
+  if (minAmountOut > MAX_NOTE_VALUE) {
+    throw new Error("Swap minAmountOut exceeds maximum note value");
+  }
+
+  return { denomIn, amountIn, denomOut, minAmountOut, mode, isPublicBuyAnml };
+}
+
+export interface NormalizedAddLiquidityParams {
+  poolId: number;
+  amountA: bigint;
+  amountB: bigint;
+  denomA: string;
+  denomB?: string;
+  minShares: bigint;
+}
+
+export function validateAddLiquidityParams(
+  params: Record<string, unknown>,
+): NormalizedAddLiquidityParams {
+  const poolIdBig = parseNonNegativeBigIntParam(params.poolId, "poolId", 0n);
+  if (poolIdBig < 1n || poolIdBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("poolId must be a positive integer");
+  }
+  const amountA = parseNonNegativeBigIntParam(params.amountA, "amountA", 0n);
+  const amountB = parseNonNegativeBigIntParam(params.amountB, "amountB", 0n);
+  if (amountA <= 0n || amountB <= 0n) {
+    throw new Error("addLiquidity amountA and amountB must both be positive");
+  }
+  const minShares = parseNonNegativeBigIntParam(params.minShares, "minShares", 1n);
+  if (minShares < 1n) {
+    throw new Error("minShares must be at least 1");
+  }
+  const denomA =
+    typeof params.denomA === "string" && params.denomA.trim() ? params.denomA.trim() : UERTH;
+  assertValidDenom(denomA, "denomA", true);
+
+  let denomB: string | undefined;
+  if (params.denomB !== undefined && params.denomB !== null && params.denomB !== "") {
+    if (typeof params.denomB !== "string") throw new Error("Invalid denomB");
+    const trimmed = params.denomB.trim();
+    if (trimmed) {
+      assertValidDenom(trimmed, "denomB", true);
+      if (trimmed === denomA) {
+        throw new Error("denomA and denomB must differ");
+      }
+      denomB = trimmed;
+    }
+  }
+
+  return {
+    poolId: Number(poolIdBig),
+    amountA,
+    amountB,
+    denomA,
+    denomB,
+    minShares,
+  };
+}
+
+export interface NormalizedRemoveLiquidityParams {
+  poolId: number;
+  shares: bigint;
+  tokenDenom?: string;
+}
+
+export function validateRemoveLiquidityParams(
+  params: Record<string, unknown>,
+): NormalizedRemoveLiquidityParams {
+  const poolIdBig = parseNonNegativeBigIntParam(params.poolId, "poolId", 0n);
+  if (poolIdBig < 1n || poolIdBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("poolId must be a positive integer");
+  }
+  const shares = parseNonNegativeBigIntParam(params.shares, "shares", 0n);
+  if (shares <= 0n) {
+    throw new Error("shares must be positive");
+  }
+  let tokenDenom: string | undefined;
+  if (params.tokenDenom !== undefined && params.tokenDenom !== null && params.tokenDenom !== "") {
+    if (typeof params.tokenDenom !== "string") throw new Error("Invalid tokenDenom");
+    const trimmed = params.tokenDenom.trim();
+    if (trimmed) {
+      assertValidDenom(trimmed, "tokenDenom", false);
+      tokenDenom = trimmed;
+    }
+  }
+  return { poolId: Number(poolIdBig), shares, tokenDenom };
+}
+
+export interface NormalizedClaimAnmlParams {
+  days: number;
+}
+
+export function validateClaimAnmlParams(params: Record<string, unknown>): NormalizedClaimAnmlParams {
+  const daysBig = parseNonNegativeBigIntParam(params.days, "days", 1n);
+  if (daysBig < 1n || daysBig > 7n) {
+    throw new Error("claimAnml days must be an integer between 1 and 7");
+  }
+  return { days: Number(daysBig) };
+}
+
+export interface NormalizedSetCaretakerParams {
+  percentages: Array<{ optionId: number; percent: number }>;
+}
+
+export function validateSetCaretakerParams(
+  params: Record<string, unknown>,
+): NormalizedSetCaretakerParams {
+  if (!Array.isArray(params.percentages)) {
+    throw new Error("percentages must be an array");
+  }
+  if (params.percentages.length > 20) {
+    throw new Error("Too many Caretaker allocation entries (max 20)");
+  }
+  const seen = new Set<number>();
+  let total = 0;
+  const percentages = params.percentages.map((entry, idx) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`Invalid percentages[${idx}]`);
+    }
+    const item = entry as { optionId?: unknown; percent?: unknown };
+    const optIdBig = parseNonNegativeBigIntParam(item.optionId, `percentages[${idx}].optionId`, 0n);
+    if (optIdBig < 1n || optIdBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`percentages[${idx}].optionId must be a positive integer`);
+    }
+    const optionId = Number(optIdBig);
+    if (seen.has(optionId)) {
+      throw new Error(`Duplicate Caretaker optionId ${optionId}`);
+    }
+    seen.add(optionId);
+    const pctBig = parseNonNegativeBigIntParam(item.percent, `percentages[${idx}].percent`, 0n);
+    if (pctBig < 1n || pctBig > 100n) {
+      throw new Error(`percentages[${idx}].percent must be between 1 and 100`);
+    }
+    const percent = Number(pctBig);
+    total += percent;
+    return { optionId, percent };
+  });
+  if (percentages.length > 0 && total !== 100) {
+    throw new Error(`Caretaker percentages must sum to 100 (got ${total})`);
+  }
+  return { percentages };
+}
+
+export interface NormalizedVoteProposalParams {
+  proposalId: bigint;
+  option: 1 | 2;
+  round: bigint;
+}
+
+export function validateVoteProposalParams(
+  params: Record<string, unknown>,
+): NormalizedVoteProposalParams {
+  const proposalId = parseNonNegativeBigIntParam(params.proposalId, "proposalId", 0n);
+  if (proposalId < 1n) {
+    throw new Error("proposalId must be a positive integer");
+  }
+  const optionBig = parseNonNegativeBigIntParam(params.option, "option", 0n);
+  if (optionBig !== 1n && optionBig !== 2n) {
+    throw new Error("voteProposal option must be 1 (YES) or 2 (NO)");
+  }
+  const round = parseNonNegativeBigIntParam(params.round, "round", 0n);
+  return { proposalId, option: optionBig === 1n ? 1 : 2, round };
+}
+
+export interface NormalizedBindHandleParams {
+  handle: string;
+}
+
+export function validateBindHandleParams(
+  params: Record<string, unknown>,
+): NormalizedBindHandleParams {
+  if (params.handle !== undefined && params.handle !== null && typeof params.handle !== "string") {
+    throw new Error("handle must be a string");
+  }
+  const cleanHandle = String(params.handle ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^@/, "");
+  if (cleanHandle !== "" && !VALID_HANDLE_RE.test(cleanHandle)) {
+    throw new Error(
+      `Invalid handle "${cleanHandle}" (expected 3–32 chars of a-z, 0-9, and -, no leading/trailing dash)`,
+    );
+  }
+  return { handle: cleanHandle };
 }
 
 export interface NormalizedExecuteContractPrivateParams {
@@ -168,9 +456,7 @@ export function validateExecuteContractPrivateParams(
   const denom =
     typeof params.denom === "string" && params.denom.trim() ? params.denom.trim() : UANML;
   if (amount > 0n) {
-    if (!VALID_DENOM_RE.test(denom) || denom.startsWith("derth/")) {
-      throw new Error(`Invalid deposit denom "${denom}"`);
-    }
+    assertValidDenom(denom, "denom", false);
   }
   const rawGas = params.wasmGasLimit ?? params.wasm_gas_limit;
   const wasmGasLimit = parseNonNegativeBigIntParam(rawGas, "wasmGasLimit", 1_500_000n);
@@ -265,9 +551,7 @@ export function validateExecuteContractParams(
       throw new Error("Invalid privateDeposit.amount");
     }
     const denom = typeof dep.denom === "string" ? dep.denom.trim() : "";
-    if (!VALID_DENOM_RE.test(denom) || denom.startsWith("derth/")) {
-      throw new Error(`Invalid privateDeposit.denom "${denom}"`);
-    }
+    assertValidDenom(denom, "privateDeposit.denom", false);
     privateDeposit = { denom, amount: amt };
   }
 
@@ -286,9 +570,7 @@ export function validateExecuteContractParams(
       }
       const coin = entry as { denom?: unknown; amount?: unknown };
       const denom = typeof coin.denom === "string" ? coin.denom.trim() : "";
-      if (!VALID_DENOM_RE.test(denom) || denom.startsWith("derth/")) {
-        throw new Error(`Invalid funds[${i}].denom "${denom}"`);
-      }
+      assertValidDenom(denom, `funds[${i}].denom`, false);
       const amt = parseNonNegativeBigIntParam(coin.amount, `funds[${i}].amount`, 0n);
       if (amt <= 0n) {
         throw new Error(`funds[${i}].amount must be positive`);
@@ -320,12 +602,42 @@ export function validateExecuteContractParams(
 }
 
 export function validateDappWriteParams(method: string, params: Record<string, unknown>): void {
-  if (method === "shield") {
-    validateShieldParams(params);
-  } else if (method === "executeContractPrivate") {
-    validateExecuteContractPrivateParams(params);
-  } else if (method === "executeContract") {
-    validateExecuteContractParams(params);
+  switch (method) {
+    case "send":
+      validateSendParams(params);
+      return;
+    case "shield":
+      validateShieldParams(params);
+      return;
+    case "swap":
+      validateSwapParams(params);
+      return;
+    case "addLiquidity":
+      validateAddLiquidityParams(params);
+      return;
+    case "removeLiquidity":
+      validateRemoveLiquidityParams(params);
+      return;
+    case "claimAnml":
+      validateClaimAnmlParams(params);
+      return;
+    case "setCaretaker":
+      validateSetCaretakerParams(params);
+      return;
+    case "voteProposal":
+      validateVoteProposalParams(params);
+      return;
+    case "bindHandle":
+      validateBindHandleParams(params);
+      return;
+    case "executeContractPrivate":
+      validateExecuteContractPrivateParams(params);
+      return;
+    case "executeContract":
+      validateExecuteContractParams(params);
+      return;
+    default:
+      throw new Error(`Unsupported Earth Wallet method: ${method}`);
   }
 }
 
@@ -366,18 +678,30 @@ export function summarizeDappRequest(
       };
     }
     case "send": {
-      const recipient = String(params.recipient ?? "");
-      const denom = String(params.denom ?? UERTH);
-      const amount = String(params.amount ?? "0");
-      const priv = params.mode === "shielded" || recipient.startsWith("erthz1");
+      const normalized = validateSendParams(params);
+      const title = normalized.isUnshield
+        ? "Unshield to Public Address"
+        : normalized.isShielded
+          ? "Private Transfer"
+          : "Public Transfer";
       return {
-        title: priv ? "Private Transfer" : "Public Transfer",
+        title,
         rows: [
-          { label: "Recipient", value: `${recipient.slice(0, 16)}…${recipient.slice(-6)}` },
-          { label: "Amount", value: `${formatMicro(amount)} ${denomSymbol(denom)}` },
-          { label: "Privacy", value: priv ? "Zero-Knowledge Shielded" : "Public" },
+          { label: "Recipient", value: normalized.recipient },
+          {
+            label: "Amount",
+            value: `${formatMicro(normalized.amount.toString())} ${denomSymbol(normalized.denom)}`,
+          },
+          {
+            label: "Privacy",
+            value: normalized.isUnshield
+              ? "Shielded → Public Unshield"
+              : normalized.isShielded
+                ? "Zero-Knowledge Shielded"
+                : "Public",
+          },
         ],
-        isPrivate: priv,
+        isPrivate: normalized.isShielded,
       };
     }
     case "shield": {
@@ -406,70 +730,109 @@ export function summarizeDappRequest(
       };
     }
     case "swap": {
-      const priv = params.mode !== "public";
+      const normalized = validateSwapParams(params);
+      const isShieldedSwap = !normalized.isPublicBuyAnml;
       return {
-        title: priv ? "Shielded Swap" : "Public Swap",
+        title: isShieldedSwap ? "Shielded Swap" : "Public Swap (Buy ANML)",
         rows: [
           {
             label: "Pay",
-            value: `${formatMicro(String(params.amountIn ?? "0"))} ${denomSymbol(String(params.denomIn ?? UERTH))}`,
+            value: `${formatMicro(normalized.amountIn.toString())} ${denomSymbol(normalized.denomIn)}`,
           },
           {
             label: "Receive (min)",
-            value: `${formatMicro(String(params.minAmountOut ?? "0"))} ${denomSymbol(String(params.denomOut ?? UANML))}`,
+            value: `${formatMicro(normalized.minAmountOut.toString())} ${denomSymbol(normalized.denomOut)}`,
           },
-          { label: "Proof", value: priv ? "Local UltraHonk ZK" : "Public secp256k1" },
+          {
+            label: "Proof",
+            value: isShieldedSwap ? "Local UltraHonk ZK" : "Public secp256k1",
+          },
         ],
-        isPrivate: priv,
+        isPrivate: isShieldedSwap,
       };
     }
-    case "addLiquidity":
+    case "addLiquidity": {
+      const normalized = validateAddLiquidityParams(params);
+      const tokenALabel = denomSymbol(normalized.denomA);
+      const tokenBLabel = normalized.denomB ? denomSymbol(normalized.denomB) : "Pool Token";
       return {
-        title: `Add Liquidity (Pool #${params.poolId})`,
+        title: `Add Liquidity (Pool #${normalized.poolId})`,
         rows: [
-          { label: "ERTH", value: `${formatMicro(String(params.amountA ?? "0"))} ERTH` },
-          { label: "Token", value: `${formatMicro(String(params.amountB ?? "0"))}` },
+          {
+            label: tokenALabel,
+            value: `${formatMicro(normalized.amountA.toString())} ${tokenALabel}`,
+          },
+          {
+            label: tokenBLabel,
+            value: `${formatMicro(normalized.amountB.toString())}${normalized.denomB ? ` ${tokenBLabel}` : ""}`,
+          },
+          { label: "Min LP Shares", value: formatMicro(normalized.minShares.toString()) },
         ],
         isPrivate: false,
       };
-    case "removeLiquidity":
+    }
+    case "removeLiquidity": {
+      const normalized = validateRemoveLiquidityParams(params);
       return {
-        title: `Remove Liquidity (Pool #${params.poolId})`,
-        rows: [{ label: "LP Shares", value: formatMicro(String(params.shares ?? "0")) }],
+        title: `Remove Liquidity (Pool #${normalized.poolId})`,
+        rows: [
+          {
+            label: "LP Shares",
+            value: `${formatMicro(normalized.shares.toString())} LP #${normalized.poolId}`,
+          },
+        ],
         isPrivate: false,
       };
-    case "claimAnml":
+    }
+    case "claimAnml": {
+      const normalized = validateClaimAnmlParams(params);
       return {
         title: "Claim Shielded ANML",
         rows: [
-          { label: "Days", value: `${params.days ?? 1} day(s)` },
+          { label: "Days", value: `${normalized.days} day(s)` },
           { label: "Proof", value: "Anonymous PoP Claim ZK" },
         ],
         isPrivate: true,
       };
+    }
     case "setCaretaker": {
-      const pcts = (params.percentages as Array<{ optionId: number; percent: number }>) ?? [];
+      const normalized = validateSetCaretakerParams(params);
       return {
-        title: "Set Caretaker Allocation",
-        rows: pcts.map((p) => ({ label: `Option #${p.optionId}`, value: `${p.percent}%` })),
+        title:
+          normalized.percentages.length === 0
+            ? "Clear Caretaker Allocation"
+            : "Set Caretaker Allocation",
+        rows:
+          normalized.percentages.length === 0
+            ? [{ label: "Allocation", value: "Clear all options" }]
+            : normalized.percentages.map((p) => ({
+                label: `Option #${p.optionId}`,
+                value: `${p.percent}%`,
+              })),
         isPrivate: true,
       };
     }
-    case "voteProposal":
+    case "voteProposal": {
+      const normalized = validateVoteProposalParams(params);
       return {
-        title: `Vote Proposal #${params.proposalId}`,
+        title: `Vote Proposal #${normalized.proposalId.toString()}`,
         rows: [
-          { label: "Choice", value: Number(params.option) === 1 ? "YES" : "NO" },
+          { label: "Choice", value: normalized.option === 1 ? "YES" : "NO" },
           { label: "Chamber", value: "Human Assembly (Anonymous)" },
         ],
         isPrivate: true,
       };
-    case "bindHandle":
+    }
+    case "bindHandle": {
+      const normalized = validateBindHandleParams(params);
       return {
-        title: params.handle ? `Claim @${params.handle}` : "Release Handle",
-        rows: [{ label: "Handle", value: params.handle ? `@${params.handle}` : "(release)" }],
+        title: normalized.handle ? `Claim @${normalized.handle}` : "Release Handle",
+        rows: [
+          { label: "Handle", value: normalized.handle ? `@${normalized.handle}` : "(release)" },
+        ],
         isPrivate: true,
       };
+    }
     case "executeContractPrivate": {
       const normalized = validateExecuteContractPrivateParams(params);
       const proofs = normalized.membershipProofs?.length ?? 0;

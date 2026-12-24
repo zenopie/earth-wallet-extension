@@ -82,7 +82,7 @@ import {
   encodeMsgStakeVote,
   encodeStakeProof,
 } from "../chain/proto";
-import { matchIdentityLeaf } from "../chain/sync";
+import { matchIdentityLeaf, mergeKnownDenomsFromResponses } from "../chain/sync";
 import {
   summarizeDappRequest,
   validateDappWriteParams,
@@ -855,5 +855,107 @@ describe("Earth Network (earth-3) Cryptography & Viewing Keys", () => {
     expect(tree.size).toBe(2);
     expect(tree.getLeaf(0)).toBe(0n);
     expect(tree.getLeaf(1)).toBe(22n);
+  });
+
+  it("R3-M1: mergeKnownDenomsFromResponses indexes shielded assets, singular DEX pools, and dexlp denoms", () => {
+    const denoms = mergeKnownDenomsFromResponses(
+      {
+        assets: [{ denom: "ibc/111111" }, { denom: "uatom" }],
+      },
+      {
+        pool: [
+          { pool_id: "1", reserve_token: { denom: "uanml" } },
+          { pool_id: 2, reserve_token: { denom: "ibc/222222" } },
+        ],
+      },
+    );
+    expect(denoms.get(frToHex(assetId("uerth")))).toBe("uerth");
+    expect(denoms.get(frToHex(assetId("uanml")))).toBe("uanml");
+    expect(denoms.get(frToHex(assetId("ibc/111111")))).toBe("ibc/111111");
+    expect(denoms.get(frToHex(assetId("uatom")))).toBe("uatom");
+    expect(denoms.get(frToHex(assetId("ibc/222222")))).toBe("ibc/222222");
+    expect(denoms.get(frToHex(assetId("dexlp/1")))).toBe("dexlp/1");
+    expect(denoms.get(frToHex(assetId("dexlp/2")))).toBe("dexlp/2");
+  });
+
+  it("R3-M2: validates and summarizes send, swap, addLiquidity, bindHandle, and other write actions consistently", () => {
+    const keys = deriveKeysFromMnemonic(ABANDON_MNEMONIC, 0);
+
+    // send: unshield displays full public recipient and clear Unshield title
+    const unshield = summarizeDappRequest("send", {
+      recipient: keys.address,
+      denom: "uerth",
+      amount: "2500000",
+      mode: "shielded",
+    });
+    expect(unshield.title).toBe("Unshield to Public Address");
+    expect(unshield.rows.some((r) => r.label === "Recipient" && r.value === keys.address)).toBe(true);
+    expect(() =>
+      validateDappWriteParams("send", { recipient: "invalid", denom: "uerth", amount: "1000" }),
+    ).toThrow();
+    expect(() =>
+      validateDappWriteParams("send", { recipient: keys.address, denom: "uanml", amount: "1000", mode: "shielded" }),
+    ).toThrow();
+
+    // swap: mode="public" with non-uanml denomOut executes & summarizes as Shielded Swap
+    const swapNonAnml = summarizeDappRequest("swap", {
+      denomIn: "uerth",
+      amountIn: "1000000",
+      denomOut: "ibc/abcd",
+      mode: "public",
+    });
+    expect(swapNonAnml.title).toBe("Shielded Swap");
+    expect(swapNonAnml.isPrivate).toBe(true);
+
+    const swapBuyAnml = summarizeDappRequest("swap", {
+      denomIn: "uerth",
+      amountIn: "1000000",
+      denomOut: "uanml",
+      mode: "public",
+    });
+    expect(swapBuyAnml.title).toBe("Public Swap (Buy ANML)");
+    expect(swapBuyAnml.isPrivate).toBe(false);
+    expect(() =>
+      validateDappWriteParams("swap", { denomIn: "uerth", denomOut: "uerth", amountIn: "1000" }),
+    ).toThrow();
+
+    // addLiquidity: displays both actual denoms and Min LP Shares, rejects shielded-only uanml
+    const addLp = summarizeDappRequest("addLiquidity", {
+      poolId: 2,
+      amountA: "5000000",
+      amountB: "2500000",
+      denomA: "uerth",
+      denomB: "ibc/usdc",
+      minShares: "100000",
+    });
+    expect(addLp.rows.some((r) => r.label === "ERTH" && r.value.includes("5 ERTH"))).toBe(true);
+    expect(addLp.rows.some((r) => r.label === "IBC/USDC" && r.value.includes("2.5 IBC/USDC"))).toBe(true);
+    expect(addLp.rows.some((r) => r.label === "Min LP Shares")).toBe(true);
+    expect(() =>
+      validateDappWriteParams("addLiquidity", {
+        poolId: 1,
+        amountA: "1000",
+        amountB: "1000",
+        denomA: "uerth",
+        denomB: "uanml",
+      }),
+    ).toThrow();
+
+    // bindHandle: normalizes "@", renders "Release Handle" for "@" or whitespace, validates format
+    const releaseViaAt = summarizeDappRequest("bindHandle", { handle: "  @  " });
+    expect(releaseViaAt.title).toBe("Release Handle");
+    const claimAlice = summarizeDappRequest("bindHandle", { handle: " @Alice-99 " });
+    expect(claimAlice.title).toBe("Claim @alice-99");
+    expect(() => validateDappWriteParams("bindHandle", { handle: "-bad" })).toThrow();
+    expect(() => validateDappWriteParams("bindHandle", { handle: "ab" })).toThrow();
+
+    // setCaretaker / voteProposal / claimAnml validation
+    expect(() =>
+      validateDappWriteParams("setCaretaker", { percentages: [{ optionId: 1, percent: 60 }] }),
+    ).toThrow();
+    expect(() =>
+      validateDappWriteParams("voteProposal", { proposalId: 1, option: 3 }),
+    ).toThrow();
+    expect(() => validateDappWriteParams("claimAnml", { days: 8 })).toThrow();
   });
 });
