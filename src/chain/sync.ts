@@ -594,7 +594,11 @@ export async function syncWalletWithIndexer(params: {
       `${baseUrl}/identity/zeroed?from_height=${state.idZeroCursor}&limit=${LIMIT}`,
     );
     for (const [, indices] of page.blocks) {
-      for (const idx of indices) idTree.setLeaf(idx, 0n);
+      for (const idx of indices) {
+        if (idx >= 0 && idx < idTree.size) {
+          idTree.setLeaf(idx, 0n);
+        }
+      }
     }
     state.idZeroCursor = Math.max(state.idZeroCursor, page.next_height);
     if (!page.complete) break;

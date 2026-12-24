@@ -383,12 +383,17 @@ export default function App() {
                   {r.label}
                 </span>
                 <span
-                  className={r.label === "Contract" || r.label === "Method" ? "mono" : undefined}
+                  className={
+                    r.label === "Contract" || r.label === "Method" || r.label === "Recipient"
+                      ? "mono"
+                      : undefined
+                  }
                   style={{
                     fontWeight: 600,
                     fontSize: 12,
                     textAlign: "right",
                     wordBreak: "break-all",
+                    ...(r.label === "Warning" ? { color: "#f87171" } : {}),
                   }}
                 >
                   {r.value}

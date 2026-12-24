@@ -5,7 +5,7 @@ import { secp256k1 } from "@noble/curves/secp256k1";
 import { x25519 } from "@noble/curves/ed25519";
 import { sha256 } from "@noble/hashes/sha256";
 import { base64 } from "@scure/base";
-import { EARTH_CHAIN_ID, MIN_GAS_PRICE_UERTH, NetworkSettings, UERTH } from "./config";
+import { EARTH_CHAIN_ID, MIN_GAS_PRICE_UERTH, NetworkSettings, UANML, UERTH } from "./config";
 import {
   ProtoAction,
   ProtoBundle,
@@ -293,14 +293,33 @@ export async function buyAnmlPublic(params: {
   });
 }
 
+async function fetchPoolTokenDenom(lcdUrl: string, poolId: number): Promise<string> {
+  const res = await fetch(`${lcdUrl}/earth/dex/v1/pool/${poolId}`);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch DEX pool #${poolId} (HTTP ${res.status})`);
+  }
+  const data = (await res.json()) as {
+    pool?: { reserve_token?: { denom?: string }; token_denom?: string };
+  };
+  const denom = data.pool?.reserve_token?.denom ?? data.pool?.token_denom ?? "";
+  if (!denom) {
+    throw new Error(`Pool #${poolId} has no reserve token denom`);
+  }
+  return denom;
+}
+
 export async function addLiquidityPublic(params: {
   keys: EarthWalletKeys;
   network: NetworkSettings;
   poolId: number;
   amountA: string;
   amountB: string;
+  denomA?: string;
+  denomB?: string;
   minShares: string;
 }): Promise<BroadcastResult> {
+  const denomA = params.denomA || UERTH;
+  const denomB = params.denomB || (await fetchPoolTokenDenom(params.network.lcdUrl, params.poolId));
   return signAndBroadcastTransparent({
     keys: params.keys,
     network: params.network,
@@ -310,8 +329,8 @@ export async function addLiquidityPublic(params: {
         value: encodeMsgAddLiquidity({
           creator: params.keys.address,
           poolId: params.poolId,
-          amountA: params.amountA,
-          amountB: params.amountB,
+          amountA: { denom: denomA, amount: params.amountA },
+          amountB: { denom: denomB, amount: params.amountB },
           minShares: params.minShares,
         }),
       },
@@ -325,11 +344,20 @@ export async function removeLiquidityPublic(params: {
   network: NetworkSettings;
   poolId: number;
   shares: string;
+  tokenDenom?: string;
 }): Promise<BroadcastResult> {
-  const rho = randomFr();
-  const rcm = randomFr();
-  const pc = notePc(params.keys.ownerPk, rho, rcm);
-  const ct = encryptV2BlindNote({ ekPub: params.keys.ekPub, rho, rcm });
+  const tokenDenom =
+    params.tokenDenom || (await fetchPoolTokenDenom(params.network.lcdUrl, params.poolId));
+  const isShieldedOnlyToken = tokenDenom === UANML;
+  let pcBytes: Uint8Array | undefined;
+  let ctBytes: Uint8Array | undefined;
+  if (isShieldedOnlyToken) {
+    const rho = randomFr();
+    const rcm = randomFr();
+    const pc = notePc(params.keys.ownerPk, rho, rcm);
+    pcBytes = frToBytes(pc);
+    ctBytes = encryptV2BlindNote({ ekPub: params.keys.ekPub, rho, rcm });
+  }
   return signAndBroadcastTransparent({
     keys: params.keys,
     network: params.network,
@@ -339,9 +367,9 @@ export async function removeLiquidityPublic(params: {
         value: encodeMsgRemoveLiquidity({
           creator: params.keys.address,
           poolId: params.poolId,
-          shares: params.shares,
-          pc: frToBytes(pc),
-          ciphertext: ct,
+          shares: { denom: `dexlp/${params.poolId}`, amount: params.shares },
+          pc: pcBytes,
+          ciphertext: ctBytes,
         }),
       },
     ],
@@ -1193,7 +1221,7 @@ export async function swapShielded(params: {
     keys: params.keys,
     state: params.state,
     baseReleases: { [params.denomIn]: params.amountIn },
-    extraActionGas: DEFAULT_NOTE_GAS * 2n,
+    extraActionGas: 300_000n + DEFAULT_NOTE_GAS,
   });
 
   const rho = randomFr();
@@ -1246,7 +1274,19 @@ export interface AppMembershipProofRequest {
   maxPredecessor?: number | string | bigint;
 }
 
-const NO_BOUND = (1n << 63n) - 1n;
+export const NO_BOUND = (1n << 63n) - 1n;
+
+/**
+ * Resolves an optional `maxActivation` / `maxPredecessor` bound:
+ * - `undefined` / `null` / `""` → `NO_BOUND` (unbounded)
+ * - explicit `0` / `"0"` / `0n` → `0n` (strict bound preserved, matching chain `*int64`)
+ */
+export function resolveOptionalBound(raw: number | string | bigint | null | undefined): bigint {
+  if (raw === undefined || raw === null || raw === "") return NO_BOUND;
+  const v = BigInt(raw);
+  if (v < 0n) throw new Error("Membership bound must be non-negative");
+  return v;
+}
 
 export async function executeContractPrivate(params: {
   keys: EarthWalletKeys;
@@ -1271,16 +1311,16 @@ export async function executeContractPrivate(params: {
       const signalBytes = base64.decode(req.signalB64);
       const scope = appScopeField(params.contract, appScopeBytes);
       const signal = appSignalField(EARTH_CHAIN_ID, params.contract, signalBytes);
-      const rawAct = BigInt(req.maxActivation ?? 0);
-      const rawPred = BigInt(req.maxPredecessor ?? 0);
+      const maxActivation = resolveOptionalBound(req.maxActivation);
+      const maxPredecessor = resolveOptionalBound(req.maxPredecessor);
       const proved = await provePersonhoodMembership({
         keys: params.keys,
         state: params.state,
         prove: params.prove,
         scope,
         signal,
-        maxActivation: rawAct === 0n ? NO_BOUND : rawAct,
-        maxPredecessor: rawPred === 0n ? NO_BOUND : rawPred,
+        maxActivation,
+        maxPredecessor,
       });
       resolvedMsgJson = resolvedMsgJson
         .replaceAll(`{{PROOF_${i}_ROOT}}`, base64.encode(frToBytes(proved.root)))
@@ -1310,7 +1350,7 @@ export async function executeContractPrivate(params: {
     keys: params.keys,
     state: params.state,
     baseReleases,
-    extraActionGas: BASE_PRIVATE_WASM_GAS + wasmGasLimit,
+    extraActionGas: BASE_PRIVATE_WASM_GAS + wasmGasLimit + (hasDeposit ? DEFAULT_NOTE_GAS : 0n),
     msgBytesLen: resolvedMsgBytes.length,
   });
 
@@ -1620,7 +1660,7 @@ export async function bindHandlePrivate(params: {
   const { planned, gasLimit, fee } = planBundleWithDynamicFee({
     keys: params.keys,
     state: params.state,
-    extraActionGas: DEFAULT_MEMBERSHIP_PROOF_GAS + DEFAULT_NOTE_GAS * 3n,
+    extraActionGas: DEFAULT_MEMBERSHIP_PROOF_GAS + DEFAULT_NOTE_GAS * 9n,
     msgBytesLen: 15_000,
   });
 
@@ -1686,11 +1726,23 @@ export async function claimAnmlDaysPrivate(params: {
   if (!params.state.identityRegistered || params.state.identityIndex === null || !params.state.identityDscKeyHex) {
     throw new Error("Register your passport in Earth Wallet mobile first, then import the same recovery phrase to claim ANML here.");
   }
-  const latest = await fetchLatestBlock(params.network.lcdUrl);
+  const [latest, leaseBounds] = await Promise.all([
+    fetchLatestBlock(params.network.lcdUrl),
+    fetchLeaseBounds(params.network.lcdUrl).catch(() => null),
+  ]);
   const timeoutHeight = BigInt(latest.height + 50);
   const today = BigInt(Math.floor(latest.timeUnix / 86400));
-  const numDays = BigInt(Math.max(1, Math.min(7, params.days ?? 1)));
-  const firstDay = today - numDays + 1n;
+  let numDays = BigInt(Math.max(1, Math.min(7, params.days ?? 1)));
+  let firstDay = today - numDays + 1n;
+  if (leaseBounds && leaseBounds.claimEarliestDay > 0n && firstDay < leaseBounds.claimEarliestDay) {
+    firstDay = leaseBounds.claimEarliestDay;
+    if (firstDay > today) {
+      throw new Error(
+        `No claimable ANML days available yet (earliest claimable day is ${leaseBounds.claimEarliestDay}, today is ${today}).`,
+      );
+    }
+    numDays = today - firstDay + 1n;
+  }
   if (firstDay <= 1n) {
     throw new Error(`Invalid claim day range (${firstDay}..${today})`);
   }

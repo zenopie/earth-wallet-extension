@@ -62,6 +62,7 @@ import {
 } from "./notes";
 import { PoseidonMerkleTree } from "./merkle";
 import {
+  NO_BOUND,
   buildBindHandleSighashFields,
   buildClaimAnmlDaysSighashFields,
   buildSetCaretakerSighashFields,
@@ -70,15 +71,23 @@ import {
   computeProtoBundleDigest,
   computeStakeFields,
   computeStakeVoteSighashFields,
+  resolveOptionalBound,
 } from "../chain/tx";
 import {
   encodeAction,
+  encodeMsgAddLiquidity,
   encodeMsgBindHandle,
+  encodeMsgRemoveLiquidity,
   encodeMsgSetCaretaker,
   encodeMsgStakeVote,
   encodeStakeProof,
 } from "../chain/proto";
 import { matchIdentityLeaf } from "../chain/sync";
+import {
+  summarizeDappRequest,
+  validateDappWriteParams,
+  validateExecuteContractPrivateParams,
+} from "../background/validation";
 import { x25519 } from "@noble/curves/ed25519";
 
 const ABANDON_MNEMONIC =
@@ -694,5 +703,157 @@ describe("Earth Network (earth-3) Cryptography & Viewing Keys", () => {
       address: keys.shieldedAddress,
     });
     expect(bhWithPred.length).toBeGreaterThan(bhWithoutPred.length);
+  });
+
+  it("C-1 & C-2: validates & prominently surfaces external shield recipients and attached contract funds", () => {
+    const self = deriveKeysFromMnemonic(ABANDON_MNEMONIC, 0);
+    const attacker = deriveKeysFromMnemonic(ABANDON_MNEMONIC, 1);
+
+    // C-1: Shield to own address shows normal summary
+    const selfShield = summarizeDappRequest(
+      "shield",
+      { denom: "uerth", amount: "5000000" },
+      { activeShieldedAddress: self.shieldedAddress },
+    );
+    expect(selfShield.title).toBe("Shield Tokens");
+    expect(selfShield.rows.some((r) => r.label === "Destination" && r.value === "Your shielded pool")).toBe(true);
+
+    // C-1: Shield to external recipient MUST show warning + full recipient address
+    const extShield = summarizeDappRequest(
+      "shield",
+      { denom: "uerth", amount: "5000000", recipient: attacker.shieldedAddress },
+      { activeShieldedAddress: self.shieldedAddress },
+    );
+    expect(extShield.title).toBe("Shield to External Address");
+    expect(extShield.rows.some((r) => r.label === "Warning")).toBe(true);
+    expect(
+      extShield.rows.some((r) => r.label === "Recipient" && r.value === attacker.shieldedAddress),
+    ).toBe(true);
+
+    // C-1: Reject invalid shield recipient, zero amount, or shielded-only denom
+    expect(() =>
+      validateDappWriteParams("shield", { denom: "uerth", amount: "5000000", recipient: "not-erthz" }),
+    ).toThrow();
+    expect(() =>
+      validateDappWriteParams("shield", { denom: "uerth", amount: "0" }),
+    ).toThrow();
+    expect(() =>
+      validateDappWriteParams("shield", { denom: "uanml", amount: "1000" }),
+    ).toThrow();
+
+    // C-2: executeContract MUST validate and surface EVERY attached public fund coin
+    const execSummary = summarizeDappRequest("executeContract", {
+      contract: self.address,
+      msg: { deposit: {} },
+      funds: [
+        { denom: "uerth", amount: "12500000" },
+        { denom: "ibc/1234", amount: "3000000" },
+      ],
+    });
+    expect(execSummary.rows.some((r) => r.label === "Attached Public Funds #1" && r.value.includes("12.5 ERTH"))).toBe(true);
+    expect(execSummary.rows.some((r) => r.label === "Attached Public Funds #2" && r.value.includes("IBC/1234"))).toBe(true);
+
+    // C-2: Reject malformed funds (negative, zero, bad denom, non-array, combined with privateDeposit)
+    expect(() =>
+      validateDappWriteParams("executeContract", {
+        contract: self.address,
+        msg: { deposit: {} },
+        funds: [{ denom: "uerth", amount: "0" }],
+      }),
+    ).toThrow();
+    expect(() =>
+      validateDappWriteParams("executeContract", {
+        contract: self.address,
+        msg: { deposit: {} },
+        funds: [{ denom: "uerth", amount: "-5" }],
+      }),
+    ).toThrow();
+    expect(() =>
+      validateDappWriteParams("executeContract", {
+        contract: self.address,
+        msg: { deposit: {} },
+        funds: "not-an-array",
+      }),
+    ).toThrow();
+    expect(() =>
+      validateDappWriteParams("executeContract", {
+        contract: self.address,
+        msg: { deposit: {} },
+        funds: [{ denom: "uerth", amount: "1000" }],
+        privateDeposit: { denom: "uanml", amount: "1000" },
+      }),
+    ).toThrow();
+  });
+
+  it("H-1: encodes MsgAddLiquidity and MsgRemoveLiquidity coins as Coin messages and omits pc/ct for public pools", () => {
+    const keys = deriveKeysFromMnemonic(ABANDON_MNEMONIC);
+    const addBytes = encodeMsgAddLiquidity({
+      creator: keys.address,
+      poolId: 2,
+      amountA: { denom: "uerth", amount: "1000000" },
+      amountB: { denom: "ibc/abcd", amount: "500000" },
+      minShares: "1",
+    });
+    // Must contain nested Coin denom strings inside length-delimited field 3 (0x1a) and field 4 (0x22)
+    const addStr = new TextDecoder().decode(addBytes);
+    expect(addStr).toContain("uerth");
+    expect(addStr).toContain("ibc/abcd");
+
+    // Non-shielded pool RemoveLiquidity omits field 4 (pc) and field 5 (ciphertext)
+    const remPublic = encodeMsgRemoveLiquidity({
+      creator: keys.address,
+      poolId: 2,
+      shares: { denom: "dexlp/2", amount: "500000" },
+    });
+    expect(new TextDecoder().decode(remPublic)).toContain("dexlp/2");
+
+    // Shielded-only pool (ANML) RemoveLiquidity includes pc (32B) and ciphertext (177B)
+    const remShielded = encodeMsgRemoveLiquidity({
+      creator: keys.address,
+      poolId: 1,
+      shares: { denom: "dexlp/1", amount: "500000" },
+      pc: new Uint8Array(32).fill(1),
+      ciphertext: new Uint8Array(177).fill(2),
+    });
+    expect(remShielded.length).toBeGreaterThan(remPublic.length + 200);
+  });
+
+  it("H-3: preserves explicit 0n bounds while mapping omitted/null bounds to NO_BOUND", () => {
+    expect(resolveOptionalBound(undefined)).toBe(NO_BOUND);
+    expect(resolveOptionalBound(null)).toBe(NO_BOUND);
+    expect(resolveOptionalBound("")).toBe(NO_BOUND);
+    expect(resolveOptionalBound(0)).toBe(0n);
+    expect(resolveOptionalBound("0")).toBe(0n);
+    expect(resolveOptionalBound(0n)).toBe(0n);
+    expect(resolveOptionalBound(1_798_000_000)).toBe(1_798_000_000n);
+
+    const keys = deriveKeysFromMnemonic(ABANDON_MNEMONIC);
+    const parsed = validateExecuteContractPrivateParams({
+      contract: keys.address,
+      msg: { test: {} },
+      membershipProofs: [
+        {
+          appScopeB64: "em9v",
+          signalB64: "c2ln",
+          maxPredecessor: 0,
+        },
+      ],
+    });
+    expect(parsed.membershipProofs?.[0].maxActivation).toBeUndefined();
+    expect(parsed.membershipProofs?.[0].maxPredecessor).toBe(0n);
+  });
+
+  it("M-3: PoseidonMerkleTree zeroing guard never inflates tree size for out-of-range indices", () => {
+    const tree = new PoseidonMerkleTree();
+    tree.appendLeaves([11n, 22n]);
+    expect(tree.size).toBe(2);
+    // Simulate guarded /identity/zeroed loop with an index ahead of local tree
+    const indices = [0, 5, 100];
+    for (const idx of indices) {
+      if (idx >= 0 && idx < tree.size) tree.setLeaf(idx, 0n);
+    }
+    expect(tree.size).toBe(2);
+    expect(tree.getLeaf(0)).toBe(0n);
+    expect(tree.getLeaf(1)).toBe(22n);
   });
 });

@@ -165,15 +165,15 @@ export function encodeMsgShield(params: {
 export function encodeMsgAddLiquidity(params: {
   creator: string;
   poolId: number | bigint;
-  amountA: string;
-  amountB: string;
+  amountA: { denom: string; amount: string };
+  amountB: { denom: string; amount: string };
   minShares: string;
 }): Uint8Array {
   return concatBytes(
     pbString(1, params.creator),
     pbVarint(2, params.poolId),
-    pbString(3, params.amountA),
-    pbString(4, params.amountB),
+    pbMsg(3, pbCoin(params.amountA.denom, params.amountA.amount)),
+    pbMsg(4, pbCoin(params.amountB.denom, params.amountB.amount)),
     pbString(5, params.minShares),
   );
 }
@@ -181,14 +181,14 @@ export function encodeMsgAddLiquidity(params: {
 export function encodeMsgRemoveLiquidity(params: {
   creator: string;
   poolId: number | bigint;
-  shares: string;
-  pc: Uint8Array;
-  ciphertext: Uint8Array;
+  shares: { denom: string; amount: string };
+  pc?: Uint8Array;
+  ciphertext?: Uint8Array;
 }): Uint8Array {
   return concatBytes(
     pbString(1, params.creator),
     pbVarint(2, params.poolId),
-    pbString(3, params.shares),
+    pbMsg(3, pbCoin(params.shares.denom, params.shares.amount)),
     pbBytes(4, params.pc),
     pbBytes(5, params.ciphertext),
   );
