@@ -67,7 +67,7 @@ interface PendingCall {
   const provider = {
     isEarthWallet: true,
     version: "1.0.0",
-    chainId: "earth-3",
+    chainId: "earth-4",
 
     request,
     connect: (options?: { scope?: "fvk" | "ivk" | "identity" }) =>

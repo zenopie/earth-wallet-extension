@@ -1,6 +1,6 @@
 // Earth Network chain endpoints, denoms, and formatting helpers.
 
-export const EARTH_CHAIN_ID = "earth-3";
+export const EARTH_CHAIN_ID = "earth-4";
 export const DEFAULT_LCD_URL = "https://lcd.erth.network";
 export const DEFAULT_RPC_URL = "https://rpc.erth.network";
 export const DEFAULT_API_URL = "https://api.erth.network";

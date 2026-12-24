@@ -212,7 +212,7 @@ export default function App() {
             />
             <h1 style={{ margin: "0 0 6px", fontSize: 22 }}>Earth Wallet</h1>
             <p className="muted" style={{ margin: 0 }}>
-              Private-by-default wallet for Earth Network (<span className="mono">earth-3</span>)
+              Private-by-default wallet for Earth Network (<span className="mono">earth-4</span>)
             </p>
           </div>
 
@@ -639,7 +639,7 @@ export default function App() {
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span className="eyebrow">Total ERTH Balance</span>
                 <span className="badge">
-                  {acc.isRegistered ? "Verified Human" : "earth-3"}
+                  {acc.isRegistered ? "Verified Human" : "earth-4"}
                 </span>
               </div>
               <div className="hero-amount">{formatMicro(totalErth)} ERTH</div>
